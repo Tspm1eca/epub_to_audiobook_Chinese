@@ -11,7 +11,7 @@ import os
 
 from edge_tts import Communicate, list_voices
 
-from audiobook_generator.config.general_config import GeneralConfig
+from audiobook_generator.config.general_config import GeneralConfig, MP3_FORMATS
 from audiobook_generator.core.audio_tags import AudioTags
 from audiobook_generator.core.audio_files import finish_audio, staged_file
 from audiobook_generator.core.utils import normalize_tts_pronunciation
@@ -217,7 +217,8 @@ class EdgeTTSProvider(BaseTTSProvider):
         logger.setLevel(config.log)
         # TTS provider specific config
         config.voice_name = config.voice_name or "en-US-GuyNeural"
-        config.output_format = config.output_format or "audio-24khz-48kbitrate-mono-mp3"
+        if config.output_format and config.output_format.lower() not in MP3_FORMATS:
+            raise ValueError('Only MP3 output is supported')
         config.voice_rate = config.voice_rate or 0
         config.voice_volume = config.voice_volume or 0
         config.voice_pitch = config.voice_pitch or 0
@@ -276,10 +277,4 @@ class EdgeTTSProvider(BaseTTSProvider):
         return " @BRK#"
 
     def get_output_file_extension(self):
-        if self.config.output_format.endswith("mp3"):
-            return "mp3"
-        else:
-            # Only mp3 supported in edge-tts https://github.com/rany2/edge-tts/issues/179
-            raise NotImplementedError(
-                f"Unknown file extension for output format: {self.config.output_format}. Only mp3 supported in edge-tts. See https://github.com/rany2/edge-tts/issues/179."
-            )
+        return "mp3"

@@ -1346,7 +1346,3 @@ class FootnoteExtractor:
                 continue
             cleaned.append(segment)
         return tuple(cleaned)
-
-    def _text_from(self, container: Tag) -> str:
-        text, _segments = self._note_content(container)
-        return text

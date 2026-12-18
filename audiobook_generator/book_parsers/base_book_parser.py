@@ -37,9 +37,7 @@ def get_supported_book_parsers() -> List[str]:
 
 
 def get_book_parser(config) -> BaseBookParser:
-    if config.input_file.endswith(EPUB):
-        from audiobook_generator.book_parsers.epub_book_parser import EpubBookParser
-        return EpubBookParser(config)
-    # elif <- new book parser goes here
-    else:
+    if not config.input_file.lower().endswith('.epub'):
         raise NotImplementedError(f"Unsupported file format: {config.input_file}")
+    from .epub_book_parser import EpubBookParser
+    return EpubBookParser(config)

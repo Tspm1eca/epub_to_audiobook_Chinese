@@ -241,47 +241,32 @@ class FootnotePipeline:
             and detection.kind == "noteref"
             and detection.link.target is not None
         }
-        for target in sorted(
-            accepted_targets - set(self.notes),
-            key=lambda item: (item.document, item.fragment),
-        ):
+        missing = sorted(accepted_targets - set(self.notes), key=lambda t: (t.document, t.fragment))
+        for target in missing:
+            reason = self.extractor.ambiguous.get(target, "accepted target was not extracted")
             detection = self._first_accepted_by_target.get(target)
-            if detection is None:
-                continue
-            source = detection.link.source_element
-            diagnostics.append(
-                FootnoteDiagnostic(
-                    source_document=detection.link.source_document,
-                    source_fragment=str(source.get("id")) if source.get("id") else None,
-                    source_summary=f"<{source.name}> {' '.join(source.stripped_strings)[:160]!r}",
-                    href=detection.link.href,
-                    target_document=target.document,
-                    target_fragment=target.fragment,
-                    reason=self.extractor.ambiguous.get(
-                        target, "accepted target was not extracted"
-                    ),
-                )
-            )
+            if detection is not None:
+                diagnostics.append(self._reference_diagnostic(detection, reason))
         for target, note in self.notes.items():
             reason = self._spoken_note_cleanup_reason(note)
-            if not reason:
-                continue
             detection = self._first_accepted_by_target.get(target)
-            if detection is None:
-                continue
-            source = detection.link.source_element
-            diagnostics.append(
-                FootnoteDiagnostic(
-                    source_document=detection.link.source_document,
-                    source_fragment=str(source.get("id")) if source.get("id") else None,
-                    source_summary=f"<{source.name}> {' '.join(source.stripped_strings)[:160]!r}",
-                    href=detection.link.href,
-                    target_document=target.document,
-                    target_fragment=target.fragment,
-                    reason=reason,
-                )
-            )
+            if reason and detection is not None:
+                diagnostics.append(self._reference_diagnostic(detection, reason))
         return diagnostics
+
+    @staticmethod
+    def _reference_diagnostic(detection, reason):
+        link = detection.link
+        source = link.source_element
+        return FootnoteDiagnostic(
+            source_document=link.source_document,
+            source_fragment=str(source.get("id")) if source.get("id") else None,
+            source_summary=f"<{source.name}> {' '.join(source.stripped_strings)[:160]!r}",
+            href=link.href,
+            target_document=link.target.document if link.target else None,
+            target_fragment=link.target.fragment if link.target else None,
+            reason=reason,
+        )
 
     @staticmethod
     def _spoken_note_cleanup_reason(note):
@@ -315,21 +300,10 @@ class FootnotePipeline:
         for detection in expected:
             target = detection.link.target
             key = (detection.link.identity, target)
-            source = detection.link.source_element
             if key not in rendered_keys:
-                diagnostics.append(
-                    FootnoteDiagnostic(
-                        source_document=document,
-                        source_fragment=(
-                            str(source.get("id")) if source.get("id") else None
-                        ),
-                        source_summary=f"<{source.name}> {' '.join(source.stripped_strings)[:160]!r}",
-                        href=detection.link.href,
-                        target_document=target.document if target else None,
-                        target_fragment=target.fragment if target else None,
-                        reason="accepted reference was not rendered at source position",
-                    )
-                )
+                diagnostics.append(self._reference_diagnostic(
+                    detection, "accepted reference was not rendered at source position"
+                ))
 
         for item in render_report:
             if not item.surrounding_text_preserved:
@@ -376,17 +350,7 @@ class FootnotePipeline:
                 or item.note_rendered
             ):
                 continue
-            diagnostics.append(
-                FootnoteDiagnostic(
-                    source_document=item.source_document,
-                    source_fragment=item.source_fragment,
-                    source_summary="reference replacement did not contain the complete extracted note",
-                    href=self._href_for_link_identity(item.identity),
-                    target_document=item.target.document,
-                    target_fragment=item.target.fragment,
-                    reason="complete extracted note was not rendered at source position",
-                )
-            )
+            diagnostics.append(self._incomplete_note_diagnostic(item))
 
         cache = dict(getattr(self.renderer, "last_expanded_cache", {}) or {})
         for item in render_report:
@@ -394,6 +358,17 @@ class FootnotePipeline:
                 self._nested_render_diagnostics(item, cache)
             )
         return diagnostics
+
+    def _incomplete_note_diagnostic(self, item):
+        return FootnoteDiagnostic(
+            source_document=item.source_document,
+            source_fragment=item.source_fragment,
+            source_summary="reference replacement did not contain the complete extracted note",
+            href=self._href_for_link_identity(item.identity),
+            target_document=item.target.document,
+            target_fragment=item.target.fragment,
+            reason="complete extracted note was not rendered at source position",
+        )
 
     def _nested_render_diagnostics(self, item, cache):
         note = self.notes.get(item.target)
@@ -432,17 +407,7 @@ class FootnotePipeline:
                             reason="nested extracted note was not rendered inside parent note",
                         )
                     ]
-                return [
-                    FootnoteDiagnostic(
-                        source_document=item.source_document,
-                        source_fragment=item.source_fragment,
-                        source_summary="reference replacement did not contain the complete extracted note",
-                        href=self._href_for_link_identity(item.identity),
-                        target_document=item.target.document,
-                        target_fragment=item.target.fragment,
-                        reason="complete extracted note was not rendered at source position",
-                    )
-                ]
+                return [self._incomplete_note_diagnostic(item)]
             cursor = found + len(payload)
         return []
 

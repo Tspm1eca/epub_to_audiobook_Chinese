@@ -137,9 +137,10 @@ def scheduled(tmp_path, monkeypatch, offline):
     monkeypatch.setattr(auto_ebook, 'setup_logging', Mock())
 
     def run_cli(cmd, **kwargs):
-        monkeypatch.setattr(sys, 'argv', cmd[1:])
-        monkeypatch.setenv('E2AB_BATCH_REPORT', kwargs['env']['E2AB_BATCH_REPORT'])
-        asyncio.run(main.main())
+        with monkeypatch.context() as child:
+            child.setattr(sys, 'argv', cmd[1:])
+            child.setenv('E2AB_BATCH_REPORT', kwargs['env']['E2AB_BATCH_REPORT'])
+            asyncio.run(main.main())
         return Mock(returncode=0)
 
     monkeypatch.setattr(auto_ebook.subprocess, 'run', run_cli)
@@ -231,3 +232,98 @@ def test_malformed_list_still_allows_audio_resume(scheduled, offline):
     assert auto_ebook.run(config) == 0
     assert before.items() <= snapshot(folder).items()
     assert audio.is_file() and len(offline[0]) == 1
+
+
+@pytest.mark.parametrize('summary_audio', ['原題', '另名', None])
+def test_renamed_body_uses_original_summary(scheduled, offline, summary_audio, monkeypatch):
+    config, folder = scheduled
+    spoken, llm = offline
+    next(folder.glob('0002_*.txt')).rename(folder / '0002_改名.txt')
+    (folder / '0002_改名.txt').write_text('章' * 2001, encoding='utf8')
+    (folder / '0002S_原題.txt').write_text('保留的摘要。', encoding='utf8')
+    if summary_audio:
+        (folder / f'0002S_{summary_audio}.mp3').touch()
+    before = snapshot(folder)
+    assert auto_ebook.run(config) == 0
+    assert spoken == ([] if summary_audio else ['保留的摘要。'])
+    convert(folder, monkeypatch)
+    llm.assert_not_awaited()
+    assert before.items() <= snapshot(folder).items()
+    assert len(list(folder.glob('0002S_*.mp3'))) == 1
+    assert not (folder / '0002S_改名.txt').exists()
+
+
+@pytest.mark.parametrize('kind', ['txt', 'mp3', 'summary', 'summary_audio'])
+def test_duplicate_files_skip_only_conflicting_chapter(scheduled, offline, kind, caplog):
+    config, folder = scheduled
+    if kind in ('txt', 'mp3'):
+        (folder / f'0001_重複.{kind}').touch()
+        if kind == 'txt':
+            next(folder.glob('0001_*.mp3')).unlink()
+    else:
+        for path in folder.glob('0001_*'):
+            path.unlink()
+        ext = 'txt' if kind == 'summary' else 'mp3'
+        for title in ['甲', '乙']:
+            (folder / f'0001S_{title}.{ext}').write_text('摘要', encoding='utf8')
+    next(folder.glob('0002_*.mp3')).unlink()
+    before = snapshot(folder)
+    assert auto_ebook.run(config) == 0
+    assert '0001' in caplog.text
+    assert len(offline[0]) == 1 and '正文 2' in offline[0][0]
+    assert before.items() <= snapshot(folder).items()
+    assert len(snapshot(folder)) == len(before) + 1
+
+
+def test_model_fallback_and_validation(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from audiobook_generator.config.general_config import SumModelSlot
+    from audiobook_generator.core.summary_client import SummaryClient, _LlmCallResult
+
+    slots = [SumModelSlot(i, str(i), 'https://example.invalid', 'test') for i in (1, 2)]
+    config = SimpleNamespace(sum_slots=slots, output_folder=str(tmp_path), log='INFO', capture_invalid_summaries=False)
+    client = SummaryClient(config)
+    valid = '中' * 201 + '\n\n結尾。'
+    request = AsyncMock(side_effect=[_LlmCallResult(switch_reason='sensitive_words_detected'),
+                                     _LlmCallResult(content='太短。'), _LlmCallResult(content=valid)])
+    monkeypatch.setattr(client, '_post_chat_completion', request)
+    monkeypatch.setattr(asyncio, 'sleep', AsyncMock())
+    summary = asyncio.run(client._get_summary_from_llm_async(None, '正文', '0001_測試.txt'))
+    assert [call.args[-1].index for call in request.await_args_list] == [1, 2, 2]
+    assert summary == '(本章总结)' + '中' * 201 + '@BRK#結尾。(总结结束)'
+
+
+def test_invalid_audio_format_fails_before_writing(tmp_path, monkeypatch):
+    with pytest.raises(SystemExit) as error:
+        convert(tmp_path, monkeypatch, '--output_format', 'wav')
+    assert error.value.code == 2
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize('extension', ['txt', 'mp3'])
+def test_ambiguous_gap_waits_for_resolution(scheduled, monkeypatch, extension):
+    config, folder = scheduled
+    for path in folder.glob('0001_*'):
+        path.unlink()
+    for title in ['甲', '乙']:
+        (folder / f'0001S_{title}.{extension}').write_text('摘要內容。', encoding='utf8')
+    launch = Mock(wraps=auto_ebook.run_conversion)
+    monkeypatch.setattr(auto_ebook, 'run_conversion', launch)
+    for _ in range(2):
+        assert auto_ebook.run(config) == 0
+    launch.assert_not_called()
+
+    audio = next(folder.glob('0002_*.mp3'))
+    audio.unlink()
+    assert auto_ebook.run(config) == 0
+    assert launch.call_args.kwargs == {'from_text': True} and audio.exists()
+
+    for path in folder.glob('0003_*'):
+        path.unlink()
+    assert auto_ebook.run(config) == 0
+    assert len(list(folder.glob('0003_*'))) == 2
+    assert not list(folder.glob('0001_*'))
+
+    (folder / f'0001S_乙.{extension}').unlink()
+    assert auto_ebook.run(config) == 0
+    assert len(list(folder.glob('0001_*'))) == 2

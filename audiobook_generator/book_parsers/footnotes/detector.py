@@ -26,7 +26,6 @@ from .marker_text import (
     NOTEREF_ID_PATTERN,
     NOTEREF_ROLE_TOKENS,
     NOTEREF_TYPE_TOKENS,
-    attr_tokens,
     has_token,
     inline_marker_text,
     is_semantic_note,

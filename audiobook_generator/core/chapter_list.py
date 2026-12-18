@@ -43,9 +43,12 @@ def expected_chapters(folder, texts, audio):
     return set()
 
 
-def missing_chapters(expected, texts, audio):
+def missing_chapters(expected, texts, audio, *, index=None):
     if not expected:
         return set()
+    if index is not None:
+        return expected.difference(number for number, files in index.items()
+                                   if files.text or files.audio or files.ambiguous)
     # Summary prefixes such as 0001S cannot satisfy a body chapter number.
     return expected.difference(name.partition('_')[0] for name in (*texts, *audio))
 

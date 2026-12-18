@@ -72,7 +72,9 @@ uv run python main.py --preview --output_text --skip_existing --language zh-TW -
 uv run python main.py --from_text --language zh-TW --voice_name zh-CN-YunxiNeural --break_duration 500 --no_ai_summary "output/book" "output/book"
 ```
 
-補錄時按正文章號辨認已有 MP3，並從同書音檔、`metadata.json` 或資料夾名稱取得書籍資訊。已有 MP3 即使是空檔也會沿用。新音檔先寫入暫存檔，通過 Mutagen 檢查後才發佈。系統能找到 FFmpeg 時會額外解碼驗證。
+正文與摘要分別按章號配對。例如更改正文標題後，`0001_新章名.txt` 仍會沿用 `0001S_原章名.txt` 和 `0001S_原章名.mp3`。若同一章號出現兩份同類檔案，排程會記錄警告並略過該章。請先確認要保留哪一份，再將其餘檔案移出書籍資料夾。
+
+補錄時會從同書音檔、`metadata.json` 或資料夾名稱取得書籍資訊。已有 MP3 即使是空檔也會沿用。新音檔先寫入暫存檔，通過 Mutagen 檢查後才發佈。系統能找到 FFmpeg 時會額外解碼驗證。
 
 ## 批次與排程
 

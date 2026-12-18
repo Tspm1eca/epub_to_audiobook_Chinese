@@ -144,3 +144,26 @@ def test_preview_and_output_filenames(tmp_path, monkeypatch, capsys):
     assert chapter['source'] == 'heading'
     assert (folder / chapter['filename']).is_file()
     assert not list(folder.glob('*.mp3'))
+
+
+@pytest.mark.parametrize('skip', [False, True])
+@pytest.mark.parametrize('has_text', [False, True])
+def test_preview_exports_text_even_with_audio(tmp_path, monkeypatch, capsys, skip, has_text):
+    make_book(tmp_path, {'c.xhtml': '<h1>新題</h1><p>匯出內容</p>'})
+    folder = tmp_path / 'out'
+    folder.mkdir()
+    audio = folder / '0001_舊題.mp3'
+    audio.write_bytes(b'original')
+    if has_text:
+        (folder / '0001_新題.txt').write_text('已有文字', encoding='utf8')
+    args = ['main.py', '--preview', '--output_text', '--json']
+    if skip:
+        args.append('--skip_existing')
+    monkeypatch.delenv('E2AB_BATCH_REPORT', raising=False)
+    monkeypatch.setattr(sys, 'argv', [*args, str(tmp_path / 'sample.epub'), str(folder)])
+    asyncio.run(main.main())
+    name = json.loads(capsys.readouterr().out)['chapters'][0]['filename']
+    text = (folder / name).read_text(encoding='utf8')
+    assert ('已有文字' if skip and has_text else '匯出內容') in text
+    assert len(list(folder.glob('*.txt'))) == 1
+    assert audio.read_bytes() == b'original'

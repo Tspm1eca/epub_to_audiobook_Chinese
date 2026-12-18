@@ -12,7 +12,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from audiobook_generator.config.general_config import GeneralConfig
+from audiobook_generator.config.general_config import GeneralConfig, MP3_FORMATS
 from audiobook_generator.tts_providers.base_tts_provider import (
     get_supported_tts_providers,
 )
@@ -153,6 +153,7 @@ def handle_args():
 
     parser.add_argument(
         "--output_format",
+        type=str.lower, choices=MP3_FORMATS,
         help="Edge TTS output format. Only mp3 output is supported.",
     )
 
@@ -229,10 +230,7 @@ def handle_args():
     if not args.input_file or (not args.output_folder and (not args.preview or args.output_text)):
         parser.error('請提供 EPUB 和輸出資料夾。純預覽可省略輸出資料夾。')
     args.output_folder = args.output_folder or '.'
-    config = GeneralConfig(args)
-    config.json = args.json
-    config.chapter_list = args.chapter_list
-    return config
+    return GeneralConfig(args)
 
 
 async def main():
@@ -242,8 +240,6 @@ async def main():
 
     logger.setLevel(config.log)
 
-    if config.from_text:
-        config.skip_existing = True
     config.counts = Counter()
     report = os.getenv('E2AB_BATCH_REPORT')
     error = None

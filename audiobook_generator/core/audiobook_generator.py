@@ -12,7 +12,7 @@ from audiobook_generator.core.audio_tags import AudioTags
 from audiobook_generator.core.utils import book_tags, renumber_mp3_track_tags
 from audiobook_generator.core.audio_files import write_text
 from audiobook_generator.core.chapter_list import expected_chapters, save_chapters, verified_chapters
-from audiobook_generator.core.summary_text import book_files, is_chapter_txt_filename
+from .book_files import ChapterFiles, book_files, chapter_index
 from audiobook_generator.tts_providers.base_tts_provider import get_async_tts_provider
 
 logger = logging.getLogger(__name__)
@@ -27,13 +27,6 @@ def chapter_filename(parser, template, idx, title, author, book_title):
     if not label:
         raise ValueError('章節檔名不可為空')
     return f'{idx:04d}_{parser.filename_title(label)}.txt'
-
-
-def get_total_chars(chapters):
-    total_characters = 0
-    for title, text in chapters:
-        total_characters += len(text)
-    return total_characters
 
 
 class AudiobookGenerator:
@@ -53,82 +46,78 @@ class AudiobookGenerator:
         self.config.chapter_titles = {}
         self.config.chapter_texts = {}
         self.config.new_tracks = set()
-        semaphore = asyncio.Semaphore(5)
-        if getattr(self.config, 'chapter_list', False) and not self.config.from_text and not self.config.preview:
-            _, texts, audio = book_files(folder)
+        config = self.config
+        _, texts, audio = book_files(folder) if folder.is_dir() else ([], {}, set())
+        config.chapter_files = chapter_index(texts, audio, folder)
+        if config.from_text:
+            config.book_tags = book_tags(folder)
+        else:
+            self._prepare_epub(folder, provider.get_break_string(), texts, audio)
+            if config.preview:
+                return
+        if config.from_text or config.chapter_list:
+            self._resume_text(folder)
+        await self._record_chapters(folder, provider)
+
+    def _prepare_epub(self, folder, break_string, texts, audio):
+        config = self.config
+        parser = get_book_parser(config)
+        chapters = parser.get_chapters(break_string)
+        self.validate_chapters(len(chapters))
+        config.book_tags = parser.get_book_author(), parser.get_book_title()
+        batch = config.chapter_list and not config.preview
+        indices = range(config.chapter_start, config.chapter_end + 1)
+        if batch:
+            indices = range(1, len(chapters) + 1)
             expected = expected_chapters(folder, texts, audio)
-            parser = get_book_parser(self.config)
-            chapters = parser.get_chapters(provider.get_break_string())
-            self.validate_chapters(len(chapters))
             if expected is None:
                 save_chapters(folder, len(chapters))
-                indices = range(1, len(chapters) + 1)
             else:
                 indices = verified_chapters(folder, expected, texts, audio, chapters)
-            author, album = parser.get_book_author(), parser.get_book_title()
-            summaries = {name[:-4] for name in texts} | audio
-            original_names = {stem.partition('_')[0][:-1]: stem.replace('S_', '_', 1) + '.txt'
-                              for stem in sorted(summaries) if stem.partition('_')[0].endswith('S')}
-            for idx in indices:
-                title, text = chapters[idx - 1]
-                name = original_names.get(f'{idx:04d}')
-                if not name:
-                    name = chapter_filename(parser, self.config.filename_template, idx, title, author, album)
+
+        filenames = {}
+        for idx in indices:
+            title, text = chapters[idx - 1]
+            number = f'{idx:04d}'
+            files = config.chapter_files.get(number, ChapterFiles())
+            name = chapter_filename(parser, config.filename_template, idx, title, *config.book_tags)
+            if config.skip_existing and not files.ambiguous:
+                name = files.body_name() or name
+            filenames[idx] = name
+            if config.skip_existing and files.ambiguous:
+                continue
+            reuse_audio = config.skip_existing and files.audio and not config.preview
+            if config.skip_existing and files.text:
+                text = (folder / files.text).read_text(encoding='utf-8-sig')
+            elif (batch or config.output_text) and not reuse_audio:
                 write_text(folder / name, text)
-                self.config.chapter_titles[name] = title
-            self.config.from_text = True
-            self.config.book_tags = author, album
-        if getattr(self.config, 'from_text', False):
-            _, texts, audio = book_files(folder)
-            author, album = getattr(self.config, 'book_tags', None) or book_tags(folder)
-            audio_numbers = {stem.partition('_')[0] for stem in audio}
-            for name in sorted(texts):
-                if not is_chapter_txt_filename(name):
-                    continue
-                if name.partition('_')[0] in audio_numbers:
-                    self.config.counts['reused'] += 1
-                    continue
-                self.config.chapter_titles.setdefault(name, name[:-4].split('_', 1)[1])
-                self.config.chapter_texts[name] = (folder / name).read_text(encoding='utf-8-sig')
-        else:
-            parser = get_book_parser(self.config)
-            chapters = parser.get_chapters(provider.get_break_string())
-            self.validate_chapters(len(chapters))
-            author, album = parser.get_book_author(), parser.get_book_title()
-            existing = {}
-            if self.config.skip_existing and folder.is_dir():
-                _, texts, audio = book_files(folder)
-                for stem in audio | {name[:-4] for name in texts}:
-                    number = stem.split('_', 1)[0]
-                    if number.isdigit():
-                        existing.setdefault(int(number), set()).add(stem)
-            selected = chapters[self.config.chapter_start - 1:self.config.chapter_end]
-            logger.info('Chapters: %s, selected characters: %s', len(chapters), get_total_chars(selected))
-            template = getattr(self.config, 'filename_template', '{title}')
-            filenames = {}
-            for idx, (title, text) in enumerate(selected, self.config.chapter_start):
-                logger.info('Chapter %s: %s, characters: %s', idx, title, len(text))
-                name = chapter_filename(parser, template, idx, title, author, album)
-                candidates = existing.get(idx, set())
-                if len(candidates) == 1:
-                    name = next(iter(candidates)) + '.txt'
-                filenames[idx] = name
-                path = folder / name
-                keep_audio = (self.config.preview or self.config.skip_existing) and path.with_suffix('.mp3').is_file()
-                if self.config.skip_existing and path.is_file():
-                    text = path.read_text(encoding='utf-8-sig')
-                elif self.config.output_text and not keep_audio:
-                    write_text(path, text)
-                self.config.chapter_titles[name] = title
-                self.config.chapter_texts[name] = text
-
-        if self.config.preview:
+            config.chapter_titles[name] = title
+            config.chapter_texts[name] = text
+        if config.preview:
             self.show_preview(parser, chapters, filenames)
-            return
 
-        self.config.book_tags = author, album
+    def _resume_text(self, folder):
+        config = self.config
+        for _, files in sorted(config.chapter_files.items()):
+            if files.ambiguous or not files.text:
+                continue
+            if not files.needs_audio:
+                config.counts['reused'] += 1
+                continue
+            name = files.text
+            config.chapter_titles[name] = Path(name).stem.split('_', 1)[1]
+            config.chapter_texts[name] = (folder / name).read_text(encoding='utf-8-sig')
+
+    async def _record_chapters(self, folder, provider):
+        author, album = self.config.book_tags
+        semaphore = asyncio.Semaphore(5)
 
         async def synthesize(name, text):
+            number = name.partition('_')[0]
+            files = self.config.chapter_files.get(number)
+            if self.config.skip_existing and files and files.audio:
+                self.config.counts['reused'] += 1
+                return
             async with semaphore:
                 output = (folder / name).with_suffix('.mp3')
                 if not text.strip():

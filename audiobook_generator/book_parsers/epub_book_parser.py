@@ -23,7 +23,6 @@ from audiobook_generator.core.utils import normalize_tts_pronunciation
 from audiobook_generator.book_parsers.footnotes import (
     DocumentStore,
     FootnotePipeline,
-    FootnoteStrictError,
 )
 
 logger = logging.getLogger(__name__)
@@ -243,7 +242,7 @@ class EpubBookParser(BaseBookParser):
     def validate_config(self):
         if self.config.input_file is None:
             raise ValueError("Epub Parser: Input file cannot be empty")
-        if not self.config.input_file.endswith(".epub"):
+        if not self.config.input_file.lower().endswith(".epub"):
             raise ValueError(
                 f"Epub Parser: Unsupported file format: {self.config.input_file}")
         if getattr(self.config, "remove_endnotes", False) and getattr(

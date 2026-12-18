@@ -5,6 +5,8 @@ from typing import List, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
+EDGE_MP3_FORMAT = 'audio-24khz-48kbitrate-mono-mp3'
+MP3_FORMATS = ('mp3', EDGE_MP3_FORMAT)
 MAX_SUM_MODELS = 3
 DEFAULT_SUM_MODEL = "book_sum"
 DEFAULT_SUM_CONCURRENCY = 10
@@ -111,8 +113,10 @@ class GeneralConfig:
         self.input_file = args.input_file
         self.output_folder = args.output_folder
         self.preview = args.preview
-        self.skip_existing = getattr(args, "skip_existing", False)
         self.from_text = getattr(args, 'from_text', False)
+        self.json = getattr(args, 'json', False)
+        self.chapter_list = getattr(args, 'chapter_list', False)
+        self.skip_existing = self.from_text or self.chapter_list or getattr(args, 'skip_existing', False)
         self.output_text = args.output_text
         self.log = args.log
         self.title_mode = args.title_mode
@@ -129,7 +133,7 @@ class GeneralConfig:
         self.tts = args.tts
         self.language = args.language
         self.voice_name = args.voice_name
-        self.output_format = args.output_format
+        self.output_format = (args.output_format or EDGE_MP3_FORMAT).lower()
 
         # TTS provider: Edge specific arguments
         self.break_duration = args.break_duration

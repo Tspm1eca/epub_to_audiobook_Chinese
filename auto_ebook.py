@@ -13,7 +13,7 @@ from contextlib import contextmanager
 
 from dotenv import load_dotenv
 from audiobook_generator.core.chapter_list import CHAPTER_LIST, expected_chapters, missing_chapters
-from audiobook_generator.core.summary_text import book_files, needs_conversion
+from audiobook_generator.core.book_files import book_files, chapter_index, needs_conversion
 from audiobook_generator.config.general_config import (
     SUM_PROBE_CACHE_ENV,
     parse_sum_slots_from_env,
@@ -253,12 +253,13 @@ def run(config):
             if book.name in failures:
                 continue
             expected = expected_chapters(folder, texts, audio)
-            missing = missing_chapters(expected, texts, audio)
+            index = chapter_index(texts, audio, folder)
+            missing = missing_chapters(expected, texts, audio, index=index)
             if missing and not books:
                 logging.warning('%s 缺少 EPUB，無法補回章節 %s', folder, sorted(missing))
             if expected is None or (missing and books):
                 stats, error = run_conversion(config, book, folder, fnote_transplant=True)
-            elif needs_conversion(folder, texts, audio, config.generate_ai_summaries, config.llm_slots):
+            elif needs_conversion(folder, texts, audio, config.generate_ai_summaries, config.llm_slots, index=index):
                 stats, error = run_conversion(config, book, folder, from_text=True)
             else:
                 skipped += 1
