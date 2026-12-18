@@ -1,11 +1,43 @@
 import argparse
+import os
+import json
+from collections import Counter
 import logging
+import asyncio
+import sys
+import shutil
+import tempfile
+from importlib import metadata
+from pathlib import Path
+
+from dotenv import load_dotenv
 
 from audiobook_generator.config.general_config import GeneralConfig
-from audiobook_generator.core.audiobook_generator import AudiobookGenerator
 from audiobook_generator.tts_providers.base_tts_provider import (
     get_supported_tts_providers,
 )
+
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
+
+def _reconfigure_stdio_utf8() -> None:
+    """Write UTF-8 when stdout/stderr are redirected (e.g. auto_ebook output.log)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            if stream.isatty():
+                continue
+        except OSError:
+            pass
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
+
+
+_reconfigure_stdio_utf8()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -15,16 +47,48 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def doctor(args):
+    from audiobook_generator.config.general_config import parse_sum_slots_from_env
+
+    packages = {}
+    for name in ('edge-tts', 'ebooklib', 'beautifulsoup4', 'lxml', 'opencc', 'cn2an',
+                 'mutagen', 'lameenc', 'aiohttp', 'aiofiles', 'python-dotenv', 'babel', 'regex'):
+        try:
+            packages[name] = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            packages[name] = None
+    folder = Path(args.output_folder or args.input_file or '.').resolve()
+    try:
+        with tempfile.TemporaryFile(dir=folder):
+            writable = True
+    except OSError:
+        writable = False
+    report = dict(python=sys.version.split()[0], packages=packages, ffmpeg=shutil.which('ffmpeg'),
+                  llm_slots=len(parse_sum_slots_from_env()), output=str(folder), writable=writable)
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        for key, value in report.items():
+            if key == 'packages':
+                for name, version in value.items():
+                    print(name, version or '缺少套件')
+            else:
+                print(key, value)
+    return 0 if writable and all(packages.values()) else 1
+
+
 def handle_args():
     parser = argparse.ArgumentParser(
         description="Convert text book to audiobook")
-    parser.add_argument("input_file", help="Path to the EPUB file")
-    parser.add_argument("output_folder", help="Path to the output folder")
+    parser.add_argument('--doctor', action='store_true', help='離線檢查環境及指定的輸出目錄')
+    parser.add_argument('--json', action='store_true', help='以 JSON 輸出診斷或預覽')
+    parser.add_argument("input_file", nargs='?', help="Path to the EPUB file")
+    parser.add_argument("output_folder", nargs="?", help="Path to the output folder")
     parser.add_argument(
         "--tts",
         choices=get_supported_tts_providers(),
         default=get_supported_tts_providers()[0],
-        help="Choose TTS provider (default: azure). azure: Azure Cognitive Services, openai: OpenAI TTS API. When using azure, environment variables MS_TTS_KEY and MS_TTS_REGION must be set. When using openai, environment variable OPENAI_API_KEY must be set.",
+        help="Choose TTS provider. Only edge is supported.",
     )
     parser.add_argument(
         "--log",
@@ -33,25 +97,19 @@ def handle_args():
         help="Log level (default: INFO), can be DEBUG, INFO, WARNING, ERROR, CRITICAL",
     )
     parser.add_argument(
-        "--preview",
+        "--skip_existing",
         action="store_true",
-        help="Enable preview mode. In preview mode, the script will not convert the text to speech. Instead, it will print the chapter index, titles, and character counts.",
+        help="沿用現有 MP3，僅合成缺少的音檔。",
     )
     parser.add_argument(
-        "--no_prompt",
+        "--preview",
         action="store_true",
-        help="Don't ask the user if they wish to continue after estimating the cloud cost for TTS. Useful for scripting.",
+        help="Enable preview mode. In preview mode, the script will not convert the text to speech and will skip Edge TTS voice-list validation. Instead, it will print the chapter index, titles, and character counts.",
     )
     parser.add_argument(
         "--language",
         default="en-US",
-        help="Language for the text-to-speech service (default: en-US). For Azure TTS (--tts=azure), check https://learn.microsoft.com/en-us/azure/ai-services/speech-service/language-support?tabs=tts#text-to-speech for supported languages. For OpenAI TTS (--tts=openai), their API detects the language automatically. But setting this will also help on splitting the text into chunks with different strategies in this tool, especially for Chinese characters. For Chinese books, use zh-CN, zh-TW, or zh-HK.",
-    )
-    parser.add_argument(
-        "--newline_mode",
-        choices=["single", "double", "none"],
-        default="double",
-        help="Choose the mode of detecting new paragraphs: 'single', 'double', or 'none'. 'single' means a single newline character, while 'double' means two consecutive newline characters. 'none' means all newline characters will be replace with blank so paragraphs will not be detected. (default: double, works for most ebooks but will detect less paragraphs for some ebooks)",
+        help="Language for text splitting and book-specific handling (default: en-US). For Chinese books, use zh-CN, zh-TW, or zh-HK.",
     )
     parser.add_argument(
         "--title_mode",
@@ -90,17 +148,30 @@ def handle_args():
 
     parser.add_argument(
         "--voice_name",
-        help="Various TTS providers has different voice names, look up for your provider settings.",
+        help="Edge TTS voice name.",
     )
 
     parser.add_argument(
         "--output_format",
-        help="Output format for the text-to-speech service. Supported format depends on selected TTS provider",
+        help="Edge TTS output format. Only mp3 output is supported.",
     )
 
     parser.add_argument(
-        "--model_name",
-        help="Various TTS providers has different neural model names",
+        "--sum_only",
+        action="store_true",
+        help="檢查總結音頻文件是否完全",
+    )
+
+    parser.add_argument(
+        "--no_ai_summary",
+        action="store_true",
+        help="不生成 AI 章節總結與對應音檔",
+    )
+
+    parser.add_argument(
+        "--capture_invalid_summaries",
+        action="store_true",
+        help="將未通過驗證的 LLM 摘要原始回覆寫入輸出資料夾的 invalid_llm_summaries.log",
     )
 
     parser.add_argument(
@@ -136,26 +207,58 @@ def handle_args():
 
     edge_tts_group.add_argument(
         "--proxy",
-        help="Proxy server for the TTS provider. Format: http://[username:password@]proxy.server:port",
+        help="Proxy server for Edge TTS. Example: http://proxy.example.com:8080",
     )
 
-    azure_edge_tts_group = parser.add_argument_group(
-        title="azure/edge specific")
-    azure_edge_tts_group.add_argument(
+    edge_tts_group.add_argument(
         "--break_duration",
         default="1250",
-        help="Break duration in milliseconds for the different paragraphs or sections (default: 1250, means 1.25 s). Valid values range from 0 to 5000 milliseconds for Azure TTS.",
+        help="Break duration in milliseconds for different paragraphs or sections (default: 1250, means 1.25 s).",
     )
 
+    parser.add_argument('--filename_template', default='{title}', help='章號後的檔名模板，支援 {title}、{author}、{book_title}、{idx}')
+    parser.add_argument('--from_text', action='store_true', help='直接使用輸出資料夾的章節 TXT 補錄缺少的 MP3')
+    parser.add_argument('--chapter_list', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
-    return GeneralConfig(args)
+    if args.doctor:
+        parser.exit(doctor(args))
+    if args.json and not args.preview:
+        parser.error('--json 需要 --preview 或 --doctor')
+    if args.preview and (args.from_text or args.sum_only):
+        parser.error('--preview 需要 EPUB 解析模式')
+    if not args.input_file or (not args.output_folder and (not args.preview or args.output_text)):
+        parser.error('請提供 EPUB 和輸出資料夾。純預覽可省略輸出資料夾。')
+    args.output_folder = args.output_folder or '.'
+    config = GeneralConfig(args)
+    config.json = args.json
+    config.chapter_list = args.chapter_list
+    return config
 
 
-def main():
+async def main():
     config = handle_args()
+    from audiobook_generator.core.audiobook_generator import AudiobookGenerator
+    from audiobook_generator.core.summary_generator import AudioSummaryGenerator
+
     logger.setLevel(config.log)
-    AudiobookGenerator(config).run()
+
+    if config.from_text:
+        config.skip_existing = True
+    config.counts = Counter()
+    report = os.getenv('E2AB_BATCH_REPORT')
+    error = None
+    try:
+        if not config.sum_only:
+            await AudiobookGenerator(config).run()
+        if not config.preview and not config.no_ai_summary:
+            await AudioSummaryGenerator(config).run()
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {str(exc)[:240]}"
+        raise
+    finally:
+        if report:
+            Path(report).write_text(json.dumps(dict(counts=config.counts, error=error)), encoding='utf-8')
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())

@@ -1,0 +1,40 @@
+[project]
+name = "epub-to-audiobook"
+version = "0.1.0"
+description = "Convert EPUB books into audiobooks with Edge TTS."
+requires-python = ">=3.9"
+dependencies = [
+    "aiofiles",
+    "aiohttp",
+    "babel>=2.18.0",
+    "beautifulsoup4",
+    "cn2an>=0.5.24",
+    "ebooklib",
+    "edge-tts",
+    "lameenc",
+    "lxml",
+    "mutagen",
+    "opencc",
+    "python-dotenv",
+    "regex",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["main", "auto_ebook"]
+
+[tool.setuptools.packages.find]
+include = ["audiobook_generator*"]
+
+[tool.setuptools.package-data]
+"audiobook_generator.book_parsers" = ["numeric_units.json", "word_replacements.json"]
+
+[tool.pytest.ini_options]
+# pytest's cache files can hang this workspace on Google Drive.
+addopts = ["-p", "no:cacheprovider"]

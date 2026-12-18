@@ -1,8 +1,10 @@
 import asyncio
+from functools import lru_cache
 import logging
-import math
 import time
-import aiofiles
+from io import BytesIO
+
+from mutagen.mp3 import MP3
 import lameenc
 import regex as re
 import os
@@ -11,22 +13,68 @@ from edge_tts import Communicate, list_voices
 
 from audiobook_generator.config.general_config import GeneralConfig
 from audiobook_generator.core.audio_tags import AudioTags
-from audiobook_generator.core.utils import set_audio_tags
+from audiobook_generator.core.audio_files import finish_audio, staged_file
+from audiobook_generator.core.utils import normalize_tts_pronunciation
 from audiobook_generator.tts_providers.base_tts_provider import BaseTTSProvider
 
 logger = logging.getLogger(__name__)
 
 MAX_RETRIES = 3  # Max_retries constant for network errors
+SEGMENT_TIMEOUT = 120
+EDGE_TTS_CONCURRENCY = 40
 EDGE_TTS_CHARACTER_LIMIT = 3000
+_RETRY_BACKOFF_SECONDS = (1, 2, 4)
+_BREAKS = [
+    re.compile(r'''(?:[。！？!?…]+|(?<!\b[A-Za-z])\.(?![A-Za-z0-9]))[」』”’）】"')\]]*(?![」』”’）】"')\]])'''),
+    re.compile(r'[；;：]|:(?!\d)'),
+    re.compile(r'[，、]|,(?!\d)'),
+    re.compile(r'\s+'),
+]
+_TOKEN = re.compile(r'[A-Za-z0-9_./%％:~～+\-–年月日]+$')
+_SIGNED_NUMBER = r"(?P<sign>[+-])?(?P<number>\d+(?:\.\d+)?)"
+# Edge closes the socket without audio when a segment has no letters or digits.
+_SPEAKABLE = re.compile(r"[\p{L}\p{N}]")
+# One semaphore per running loop. A semaphore is bound to the loop that first uses it.
+_request_semaphores = {}
 
 
-async def get_supported_voices():
+def _request_semaphore():
+    loop = asyncio.get_running_loop()
+    closed = [key for key in _request_semaphores if key.is_closed()]
+    for key in closed:
+        del _request_semaphores[key]
+    semaphore = _request_semaphores.get(loop)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(EDGE_TTS_CONCURRENCY)
+        _request_semaphores[loop] = semaphore
+    return semaphore
+
+
+def normalize_edge_prosody(value, *, unit, default=0):
+    """Keep signed values with units; add + and unit to bare numbers."""
+    if value is None:
+        value = default
+    text = str(value).strip()
+    if not text:
+        text = str(default)
+    match = re.fullmatch(
+        rf"{_SIGNED_NUMBER}(?:{re.escape(unit)})?",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if match is None:
+        return text
+    sign = match.group("sign") or "+"
+    return f"{sign}{match.group('number')}{unit}"
+
+
+async def get_supported_voices(proxy=None):
     # List all available voices and their attributes.
     # This pulls data from the URL used by Microsoft Edge to return a list of
     # all available voices.
     # Returns:
     #     dict: A dictionary of voice attributes.
-    voices = await list_voices()
+    voices = await list_voices(proxy=proxy)
     voices = sorted(voices, key=lambda voice: voice["ShortName"])
 
     result = {}
@@ -47,97 +95,121 @@ class CommWithPauses:
         **kwargs,
     ) -> None:
         # @BRK# -> [pause=500]
-        self.text = text.replace(break_string, f"[pause={break_duration}]")
+        self.text = normalize_tts_pronunciation(text).replace(
+            break_string, f"[pause={break_duration}]"
+        )
         self.voice = voice_name
-        self.volume = f"+{kwargs.get('volume', 0)}%"
-        self.rate = f"+{kwargs.get('rate', 0)}%"
-        self.pitch = f"+{kwargs.get('pitch', 0)}Hz"
+        self.volume = normalize_edge_prosody(kwargs.get("volume", 0), unit="%")
+        self.rate = normalize_edge_prosody(kwargs.get("rate", 0), unit="%")
+        self.pitch = normalize_edge_prosody(kwargs.get("pitch", 0), unit="Hz")
         self.break_duration = break_duration
-
-        self.loop = asyncio.get_event_loop()
+        self.proxy = kwargs.get("proxy")
 
     def _split_text(self, text: str):
-        if len(text) <= EDGE_TTS_CHARACTER_LIMIT:
-            return [text]
-
+        limit = EDGE_TTS_CHARACTER_LIMIT
         chunks = []
-        while len(text) > 0:
-            if len(text) <= EDGE_TTS_CHARACTER_LIMIT:
-                chunks.append(text)
-                break
-
-            # Find the last sentence-ending punctuation before the limit
-            split_pos = -1
-            # Add more punctuation if necessary
-            punctuations = ['.', '?', '!', '。', '？', '！', "…"]
-            for p in punctuations:
-                pos = text.rfind(p, 0, EDGE_TTS_CHARACTER_LIMIT)
-                if pos > split_pos:
-                    split_pos = pos
-
-            # If no punctuation, find the last space
-            if split_pos == -1:
-                split_pos = text.rfind(' ', 0, EDGE_TTS_CHARACTER_LIMIT)
-
-            # If no space, force split
-            if split_pos == -1:
-                split_pos = EDGE_TTS_CHARACTER_LIMIT - 1
-
-            chunks.append(text[:split_pos+1])
-            text = text[split_pos+1:].lstrip()
-
+        while len(text) > limit:
+            cut = 0
+            for pattern in _BREAKS:
+                for match in pattern.finditer(text, 0, limit + 1):
+                    if match.end() <= limit:
+                        cut = match.end()
+                if cut:
+                    break
+            if not cut:
+                # Keep a number, date, percentage or Latin word together at a hard cut.
+                token = _TOKEN.search(text[:limit])
+                cut = token.start() if token and token.start() else limit
+            chunks.append(text[:cut])
+            text = text[cut:]
+        if text:
+            chunks.append(text)
         return chunks
+
+    async def _request_audio(self, segment):
+        communicate = Communicate(
+            segment, self.voice, rate=self.rate, volume=self.volume,
+            pitch=self.pitch, proxy=self.proxy,
+        )
+        chunks = []
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                chunks.append(chunk["data"])
+        data = b"".join(chunks)
+        if not data:
+            raise ValueError("Edge TTS returned empty audio")
+        info = MP3(BytesIO(data)).info
+        if info.length <= 0 or info.sketchy:
+            raise ValueError("Edge TTS returned invalid audio")
+        return data
 
     async def process_segment(self, segment):
         if re.match(r'\[pause=\d+\]', segment):
-            return await asyncio.to_thread(self.generate_silence)
+            return self.generate_silence()
+        if _SPEAKABLE.search(segment) is None:
+            return b""
 
+        last_error = None
         for i in range(MAX_RETRIES):
             try:
-                communicate = Communicate(
-                    segment, self.voice, rate=self.rate, volume=self.volume, pitch=self.pitch)
+                async with _request_semaphore():
+                    return await asyncio.wait_for(self._request_audio(segment), SEGMENT_TIMEOUT)
+            except Exception as exc:
+                last_error = exc
+                logger.error(
+                    "[%d] Edge TTS segment failed (%s: %s); %s",
+                    i, type(exc).__name__, exc,
+                    "retrying..." if i + 1 < MAX_RETRIES else "retries exhausted",
+                )
+                if i + 1 < MAX_RETRIES:
+                    await asyncio.sleep(_RETRY_BACKOFF_SECONDS[i])
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("Edge TTS segment failed without an error")
 
-            except Exception:
-                logger.error(f"[{i}] An error occurred retrying...")
+    async def run_tts(self, output=None):
+        stream = output if output is not None else BytesIO()
+        pending = []
+        for segment in re.split(r'(\[pause=\d+\])', self.text):
+            if not segment.strip():
                 continue
-            else:
-                break
+            for chunk in self._split_text(segment):
+                if chunk == "[pause=0]":
+                    continue
+                pending.append(chunk)
+                if len(pending) == EDGE_TTS_CONCURRENCY:
+                    await self._write_batch(stream, pending)
+                    pending.clear()
+        if pending:
+            await self._write_batch(stream, pending)
+        if output is None:
+            return stream.getvalue()
 
-        segment_audio = b''.join([chunk["data"] async for chunk in communicate.stream() if chunk["type"] == "audio"])
-        return segment_audio
-
-    async def run_tts(self):
-        segments = re.split(r'(\[pause=\d+\])', self.text)
-
-        final_segments = []
-        for segment in segments:
-            if not segment:
-                continue
-            if re.match(r'\[pause=\d+\]', segment):
-                final_segments.append(segment)
-            else:
-                final_segments.extend(self._split_text(segment))
-
-        tasks = [self.process_segment(s) for s in final_segments if s.strip()]
-        results = await asyncio.gather(*tasks)
-        return b''.join(results)
+    async def _write_batch(self, stream, segments):
+        # Gather preserves text order even if later requests finish first.
+        results = await asyncio.gather(*(self.process_segment(s) for s in segments), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+            stream.write(result)
 
     def generate_silence(self, sample_rate=24000, bit_depth=16):
-        num_frames = int(sample_rate * self.break_duration / 1000)
-        silent_frame = b'\x00' * (bit_depth // 8) * num_frames
-        encoder = lameenc.Encoder()
-        encoder.set_channels(1)
-        encoder.set_in_sample_rate(sample_rate)
-        encoder.set_bit_rate(128)
-        encoder.set_out_sample_rate(sample_rate)
-        encoder.set_quality(2)
-        mp3_data = encoder.encode(silent_frame)
-        mp3_data += encoder.flush()
-        return mp3_data
+        return _silence(self.break_duration, sample_rate, bit_depth)
 
-    async def save(self, audio_fname, audio_data) -> None:
-        async with aiofiles.open(audio_fname, "wb") as f:
-            await f.write(audio_data)
+
+@lru_cache(maxsize=8)
+def _silence(duration, sample_rate, bit_depth):
+    if duration == 0:
+        return b""
+    # LAME adds two 576-sample frames at 24 kHz. Round to the nearest MP3 frame.
+    frames = max(0, round(sample_rate * duration / 1000 / 576) - 2)
+    encoder = lameenc.Encoder()
+    encoder.set_channels(1)
+    encoder.set_in_sample_rate(sample_rate)
+    encoder.set_bit_rate(128)
+    encoder.set_out_sample_rate(sample_rate)
+    encoder.set_quality(2)
+    return encoder.encode(bytes(frames * 576 * (bit_depth // 8))) + encoder.flush()
 
 
 class EdgeTTSProvider(BaseTTSProvider):
@@ -151,16 +223,15 @@ class EdgeTTSProvider(BaseTTSProvider):
         config.voice_pitch = config.voice_pitch or 0
         config.proxy = config.proxy or None
 
-        # 0.000$ per 1 million characters
-        # or 0.000$ per 1000 characters
-        self.price = 0.000
         super().__init__(config)
+        self._validation_lock = asyncio.Lock()
+        self._validated = False
 
     def __str__(self) -> str:
         return f"{self.config}"
 
     async def validate_config(self):
-        supported_voices = await get_supported_voices()
+        supported_voices = await get_supported_voices(proxy=self.config.proxy)
         # logger.debug(f"Supported voices: {supported_voices}")
         if self.config.voice_name not in supported_voices:
             raise ValueError(
@@ -171,7 +242,11 @@ class EdgeTTSProvider(BaseTTSProvider):
             text: str,
             output_file: str,
             audio_tags: AudioTags,
+            *,
+            skip_existing=False,
     ):
+        if skip_existing and os.path.isfile(output_file):
+            return "reused"
         start = time.time()
         communicate = CommWithPauses(
             text=text,
@@ -184,15 +259,18 @@ class EdgeTTSProvider(BaseTTSProvider):
             proxy=self.config.proxy,
         )
 
-        audio_data = await communicate.run_tts()
-        await communicate.save(output_file, audio_data)
-
-        set_audio_tags(output_file, audio_tags)
+        async with self._validation_lock:
+            if not self._validated:
+                await self.validate_config()
+                self._validated = True
+        with staged_file(output_file) as staged:
+            with staged.open("wb") as output:
+                data = await communicate.run_tts(output)
+                if data:
+                    output.write(data)
+            await asyncio.to_thread(finish_audio, staged, audio_tags)
         logger.info(f"{os.path.basename(output_file)} Proceed Time: {round(time.time() - start, 2)}s")
-
-
-    def estimate_cost(self, total_chars):
-        return math.ceil(total_chars / 1000) * self.price
+        return "generated"
 
     def get_break_string(self):
         return " @BRK#"

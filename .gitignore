@@ -5,12 +5,11 @@ __pycache__/
 *.pyd
 
 # Virtual environment
-venv/
 .venv/
+*.egg-info/
 .idea
 .history/
 .run/
-.git_BK/
 
 # Temporary files
 *.tmp
@@ -29,6 +28,16 @@ Thumbs.db
 
 # audio files
 audiobook_output/
+books/
+output/
+*.epub
+*.mp3
+*.m4b
+*.m4a
+.chapters.json
+.auto_ebook.json
+.audiobook.json
+.auto_ebook.lock
 
 private_examples/
 
@@ -42,8 +51,19 @@ piper_models/*
 
 # Env files
 .env
+.env.*
+!.env.example
+*.local.sh
+*.local.bat
+
+# claude
+.claude/
 
 # Temp Test files
 test.py
+tests/.local/
 
 logs/
+
+auto_ebook.log
+AGENTS.md
