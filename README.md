@@ -66,10 +66,10 @@ uv run python main.py --language zh-TW --voice_name zh-CN-YunxiNeural --break_du
 uv run python main.py --preview --output_text --skip_existing --language zh-TW --voice_name zh-CN-YunxiNeural --fnote_transplant "book.epub" "output/book"
 ```
 
-**重錄一章。** 修改該章的 UTF-8 TXT，移走該章 MP3，再執行下方指令。`--from_text` 會掃描整個輸出資料夾，使用現有 TXT 補錄所有缺少對應 MP3 的章節。這個模式仍需兩個位置參數，可將同一個資料夾傳入兩次。
+**重錄一章。** 修改該章的 UTF-8 TXT，移走該章 MP3，再執行下方指令。`--from_text` 會掃描整個輸出資料夾，使用現有 TXT 補錄所有缺少對應 MP3 的章節。傳入一個現有資料夾即可。舊版的雙參數寫法也可使用。
 
 ```powershell
-uv run python main.py --from_text --language zh-TW --voice_name zh-CN-YunxiNeural --break_duration 500 --no_ai_summary "output/book" "output/book"
+uv run python main.py --from_text --language zh-TW --voice_name zh-CN-YunxiNeural --break_duration 500 --no_ai_summary "output/book"
 ```
 
 正文與摘要分別按章號配對。例如更改正文標題後，`0001_新章名.txt` 仍會沿用 `0001S_原章名.txt` 和 `0001S_原章名.mp3`。若同一章號出現兩份同類檔案，排程會記錄警告並略過該章。請先確認要保留哪一份，再將其餘檔案移出書籍資料夾。
@@ -163,10 +163,10 @@ SUM_LLM_CONCURRENCY=10
 - 模型回覆須超過 200 個中文字，且以中文句末標點結尾。每個模型最多探測 3 次，每章每模型最多請求 5 次。同一批次共用模型探測結果。摘要失敗後可在下次排程重試。
 - `--no_ai_summary` 同時跳過摘要文字與摘要音檔。批次預設啟用摘要。單次加 `--capture_invalid_summaries` 或在批次設定 `EBOOK_CAPTURE_INVALID_SUMMARIES=true` 可儲存驗證失敗的回覆。
 
-只處理輸出資料夾中已有的章節文字與摘要時，使用 `--sum_only`。這個模式會掃描整個資料夾。
+只處理輸出資料夾中已有的章節文字與摘要時，使用 `--sum_only`。傳入一個現有資料夾即可掃描全部章節，也支援舊版的 EPUB 路徑加輸出資料夾寫法。
 
 ```powershell
-uv run python main.py --sum_only --language zh-TW --voice_name zh-CN-YunxiNeural --break_duration 500 "book.epub" "output/book"
+uv run python main.py --sum_only --language zh-TW --voice_name zh-CN-YunxiNeural --break_duration 500 "output/book"
 ```
 
 ## Agent 呼叫指南
@@ -179,7 +179,7 @@ uv run python main.py --sum_only --language zh-TW --voice_name zh-CN-YunxiNeural
 | 取得章節清單 | `main.py --preview --json book.epub` | stdout 輸出 JSON，純預覽可省略輸出目錄 |
 | 匯出指定章節 | `main.py --preview --json --output_text --skip_existing --chapter_start 2 --chapter_end 4 book.epub out` | 寫入選定範圍的 TXT，兩個端點都包含在內 |
 | 合成或續做單書 | `main.py --output_text --skip_existing --no_ai_summary book.epub out` | 寫入 TXT 和 MP3。省略 `--skip_existing` 可能覆寫既有輸出 |
-| 用現有文字補錄 | `main.py --from_text --no_ai_summary out out` | 掃描整個資料夾，自動沿用已有音檔 |
+| 用現有文字補錄 | `main.py --from_text --no_ai_summary out` | 掃描整個資料夾，自動沿用已有音檔 |
 
 表內省略語音參數。中文書請明確指定語言、語音和註腳模式，並在預覽與轉換時使用相同設定。單書預設語言為 `en-US`。`--chapter_end -1` 表示直到最後一章。
 
@@ -233,10 +233,10 @@ subprocess.run(
 | 報告 | 欄位 |
 | --- | --- |
 | `--doctor --json` | `python`、`packages`、`ffmpeg`、`llm_slots`、`output`、`writable`。`llm_slots` 計算已配置槽位，模型連線會在需要生成摘要時探測 |
-| `--preview --json` | `book`、`author`、`chapter_count`（全書）、`selected_chapters`、`total_chars`、`sources`、`repeated_titles`、`chapters`。字元數與來源統計按選取範圍計算，重複章名按全書判斷 |
+| `--preview --json` | `book`、`author`、`chapter_count`（全書）、`selected_chapters`、`total_chars`、`sources`、`repeated_titles`、`chapters`。字元數與來源統計按選取範圍計算，沿用已校對的 TXT 時按該檔案的文字計算字元數，重複章名按全書判斷 |
 | `chapters[]` | `idx`、`title`、`filename`、`char_count`、`source`、`document`、`repeated`。`filename` 是預計使用的 TXT 檔名，`document` 是 EPUB 內的來源文件 |
 
-`source` 可能是 `toc`（目錄）、`toc-anchor`（錨點分章）、`heading`（正文標題）、`title`（頁面標題）、`text`（正文開頭）或 `first_few`（指定取開頭文字）。需要確認舊檔案配對時，預覽也要傳入 `--skip_existing` 和實際輸出目錄。
+`source` 可能是 `toc`（目錄）、`toc-anchor`（錨點分章）、`heading`（正文標題）、`title`（頁面標題）、`text`（正文開頭）或 `first_few`（指定取開頭文字）。需要確認舊檔案配對時，預覽也要傳入 `--skip_existing` 和實際輸出目錄。此時預覽會從章節清單、選取章數和字元統計中排除檔案衝突的章節，`chapter_count` 仍為全書章數。
 
 - `0` 表示程序正常結束。批次若已被另一個程序鎖定也會以 0 退出，請確認 stdout 是否有「批次完成」及成功、跳過、失敗本數。缺章核對警告可能需要另外查看日誌。
 - `1` 常見於轉換失敗、批次有失敗書目，或診斷發現套件缺失、目錄無法寫入。診斷時仍可讀取 stdout 的 JSON。FFmpeg 和摘要模型為選配。

@@ -8,6 +8,7 @@ import pytest
 from ebooklib import epub
 
 import main
+from audiobook_generator.book_parsers.base_book_parser import get_book_parser
 from audiobook_generator.book_parsers.epub_book_parser import EpubBookParser
 from audiobook_generator.core.audiobook_generator import chapter_filename
 
@@ -77,6 +78,91 @@ def test_cross_document_footnote(tmp_path, back):
     assert text.index('文中') < text.index('補充說明文字') < text.index('結尾')
 
 
+@pytest.mark.parametrize('cross_document', [False, True])
+def test_hidden_popup_keeps_visible_note_text(tmp_path, cross_document):
+    target = 'notes.xhtml' if cross_document else ''
+    body = f'<p>前文<a role="doc-noteref" href="{target}#n">[1]</a>後文。</p>'
+    note = ('<aside id="n" role="doc-footnote" hidden="hidden"><p>日本的'
+            '<ruby>銀行<rp>（</rp><rt>ぎんこう</rt><rp>）</rp></ruby>制度。'
+            '<span hidden="hidden">編輯註</span><span style="display:none">隱藏</span></p>'
+            '<p><span aria-hidden="true">裝飾</span><span role="doc-pagebreak">42</span>第二段。</p></aside>')
+    docs = {'c.xhtml': body, target: note} if cross_document else {'c.xhtml': body + note}
+    parser = make_book(tmp_path, docs)
+    text = ''.join(t for _, t in parser.get_chapters(' @BRK#'))
+    assert ''.join(text.split()) == '前文（註解：日本的銀行制度。第二段。回到正文）後文。'
+
+
+@pytest.mark.parametrize('markup', [
+    '<p id="n" hidden="hidden">有效註文。</p>',
+    '<p hidden="hidden"><a id="n"></a>有效註文。</p>',
+    '<p hidden="hidden"><a id="n">[1]</a>有效註文。</p>',
+    '<div style="display:none"><p id="n">有效註文。<span hidden="hidden">編輯備註</span></p></div>',
+    '<p aria-hidden="true" id="n">有效註文。</p><p hidden="hidden">隱藏續段。</p>',
+])
+def test_hidden_popup_target_without_visible_alternative(tmp_path, markup):
+    parser = make_book(tmp_path, {
+        'c.xhtml': '<p>前文<a role="doc-noteref" href="notes.xhtml#n">[1]</a>後文。</p>',
+        'notes.xhtml': f'<aside role="doc-footnote">{markup}</aside>',
+    })
+    text = ''.join(t for _, t in parser.get_chapters(' @BRK#'))
+    assert ''.join(text.split()) == '前文（註解：有效註文。回到正文）後文。'
+
+
+@pytest.mark.parametrize('visible, expected', [
+    ('<p>正常說明。</p><p>第二段。</p>', '前文（註解：正常說明。第二段。回到正文）後文。'),
+    ('<p>同上</p>', '前文後文。'),
+])
+def test_visible_note_takes_priority_over_hidden_target(tmp_path, visible, expected):
+    parser = make_book(tmp_path, {'c.xhtml': '<p>前文<a role="doc-noteref" href="#n">[1]</a>後文。</p>'
+                       f'<aside role="doc-footnote"><p hidden="hidden" id="n">隱藏首段。</p>{visible}</aside>'})
+    text = ''.join(t for _, t in parser.get_chapters(' @BRK#'))
+    assert ''.join(text.split()) == expected
+
+
+@pytest.mark.parametrize('visible', ['', '同上'])
+def test_hidden_text_does_not_qualify_note_for_speech(tmp_path, visible):
+    parser = make_book(tmp_path, {'c.xhtml': '<p>前文<a role="doc-noteref" href="#n">[1]</a>後文。</p>'
+                       f'<aside id="n" role="doc-footnote">{visible}<span hidden="hidden">隱藏說明</span></aside>'})
+    assert ''.join(t for _, t in parser.get_chapters(' @BRK#')) == '前文後文。'
+
+
+@pytest.mark.parametrize('visible', [True, False])
+def test_multiblock_note_skips_hidden_paragraphs(tmp_path, visible):
+    first = '第一段註解。' if visible else '<span hidden="hidden">隱藏說明</span>'
+    last = '<p>最後一段。</p>' if visible else ''
+    parser = make_book(tmp_path, {'c.xhtml': '<p>前文<a role="doc-noteref" href="#n">[1]</a>後文。</p>'
+                       f'<aside role="doc-footnote"><p id="n">{first}</p>'
+                       f'<p hidden="hidden">隱藏續段</p>{last}</aside>'})
+    text = ''.join(t for _, t in parser.get_chapters(' @BRK#'))
+    expected = '前文（註解：第一段註解。最後一段。回到正文）後文。' if visible else '前文後文。'
+    assert ''.join(text.split()) == expected
+
+
+def test_hidden_nested_reference_is_not_restored(tmp_path):
+    parser = make_book(tmp_path, {'c.xhtml': '<p>前文<a role="doc-noteref" href="#n">[1]</a>後文。</p>'
+                       '<aside id="n" role="doc-footnote"><span hidden="hidden">'
+                       '<a role="doc-noteref" href="#m">[2]</a></span></aside>'
+                       '<aside id="m" role="doc-footnote">隱藏巢狀說明。</aside>'})
+    assert ''.join(t for _, t in parser.get_chapters(' @BRK#')) == '前文後文。'
+
+
+def test_filtered_parent_keeps_visible_nested_note(tmp_path):
+    parser = make_book(tmp_path, {'c.xhtml': '<p>前文<a role="doc-noteref" href="#n">[1]</a>後文。</p>'
+                       '<aside id="n" role="doc-footnote">同上<a role="doc-noteref" href="#m">[2]</a></aside>'
+                       '<aside id="m" role="doc-footnote">巢狀註解。</aside>'})
+    text = ''.join(t for _, t in parser.get_chapters(' @BRK#'))
+    assert ''.join(text.split()) == '前文（註解：巢狀註解。回到正文）後文。'
+
+
+def test_nested_note_cleanup(tmp_path):
+    parser = make_book(tmp_path, {'c.xhtml': '<p>前文<a role="doc-noteref" href="#n">[1]</a>後文。</p>'
+                       '<aside id="n" role="doc-footnote">第一段註解<a role="doc-noteref" href="#m">[2]</a>續文。</aside>'
+                       '<aside id="m" role="doc-footnote">巢狀註解<span hidden="hidden">隱藏說明</span>。</aside>'})
+    text = ''.join(t for _, t in parser.get_chapters(' @BRK#'))
+    assert '隱藏說明' not in text and text.count('巢狀註解') == 1
+    assert text.index('第一段註解') < text.index('巢狀註解') < text.index('續文') < text.index('後文')
+
+
 def test_filename():
     assert chapter_filename(EpubBookParser, '{author} - {title}', 1, '提問?', '甲/乙', '書') == '0001_甲_乙 - 提問_.txt'
     with pytest.raises(ValueError):
@@ -130,6 +216,32 @@ def test_regular_links_and_math(tmp_path):
     assert text.count('一般內容') == 1
 
 
+def test_unsupported_format_exceptions():
+    config = SimpleNamespace(input_file='book.txt')
+    with pytest.raises(NotImplementedError, match='Unsupported file format'):
+        get_book_parser(config)
+    with pytest.raises(ValueError, match='Unsupported file format'):
+        EpubBookParser(config)
+
+
+@pytest.mark.parametrize('extension', ['txt', 'mp3'])
+def test_preview_skips_conflicting_chapters(tmp_path, monkeypatch, capsys, extension):
+    make_book(tmp_path, {'a.xhtml': '<h1>首章</h1><p>甲。</p>', 'b.xhtml': '<h1>次章</h1><p>乙。</p>'})
+    for title in ('A', 'B'):
+        (tmp_path / f'0001_{title}.{extension}').touch()
+    (tmp_path / '0002_edited.txt').write_text('abc', encoding='utf-8')
+    before = set(tmp_path.iterdir())
+    monkeypatch.delenv('E2AB_BATCH_REPORT', raising=False)
+    monkeypatch.setattr(sys, 'argv', ['main.py', '--preview', '--output_text', '--skip_existing', '--json',
+                                     str(tmp_path / 'sample.epub'), str(tmp_path)])
+    asyncio.run(main.main())
+    report = json.loads(capsys.readouterr().out)
+    assert report['chapter_count'] == 2 and report['selected_chapters'] == 1
+    assert [item['idx'] for item in report['chapters']] == [2]
+    assert report['total_chars'] == 3 and sum(report['sources'].values()) == 1
+    assert set(tmp_path.iterdir()) == before
+
+
 def test_preview_and_output_filenames(tmp_path, monkeypatch, capsys):
     make_book(tmp_path, {'c.xhtml': '<h1>新章</h1><p>內文</p>'})
     folder = tmp_path / 'out'
@@ -162,8 +274,10 @@ def test_preview_exports_text_even_with_audio(tmp_path, monkeypatch, capsys, ski
     monkeypatch.delenv('E2AB_BATCH_REPORT', raising=False)
     monkeypatch.setattr(sys, 'argv', [*args, str(tmp_path / 'sample.epub'), str(folder)])
     asyncio.run(main.main())
-    name = json.loads(capsys.readouterr().out)['chapters'][0]['filename']
-    text = (folder / name).read_text(encoding='utf8')
+    report = json.loads(capsys.readouterr().out)
+    chapter = report['chapters'][0]
+    text = (folder / chapter['filename']).read_text(encoding='utf8')
+    assert chapter['char_count'] == report['total_chars'] == len(text)
     assert ('已有文字' if skip and has_text else '匯出內容') in text
     assert len(list(folder.glob('*.txt'))) == 1
     assert audio.read_bytes() == b'original'

@@ -96,6 +96,7 @@ class FootnotePipeline:
             store,
             detections,
             notes,
+            target_index=extractor.target_index,
             fnote_prefix=fnote_prefix,
             fnote_suffix=fnote_suffix,
         )
@@ -131,8 +132,6 @@ class FootnotePipeline:
 
         href_by_identity = {}
         first_accepted_by_target = {}
-        accepted_noterefs_by_source = defaultdict(list)
-        renderable_count_by_source = defaultdict(int)
         for detection in self.detections or ():
             link = detection.link
             identity = getattr(link, "identity", None)
@@ -143,21 +142,8 @@ class FootnotePipeline:
             target = link.target
             if target is not None:
                 first_accepted_by_target.setdefault(target, detection)
-            if (
-                detection.kind == "noteref"
-                and target in self.notes
-            ):
-                accepted_noterefs_by_source[link.source_document].append(detection)
-                renderable_count_by_source[link.source_document] += 1
         self._href_by_identity = href_by_identity
         self._first_accepted_by_target = first_accepted_by_target
-        self._accepted_noterefs_by_source = dict(accepted_noterefs_by_source)
-        self._renderable_count_by_source = dict(renderable_count_by_source)
-
-        notes_by_document = defaultdict(list)
-        for target, note in (self.notes or {}).items():
-            notes_by_document[target.document].append((target, note))
-        self._notes_by_document = dict(notes_by_document)
 
     def process_document(self, document: str, mode: str):
         """render → (strict render checks) → unlinked markers → orphan blocks."""
@@ -201,7 +187,7 @@ class FootnotePipeline:
             removed_note_ancestors=self.renderer.last_removed_note_ancestors,
         )
         self.orphan_note_removals.extend(orphan_report.records)
-        self.footnotes_rendered += self._renderable_count_by_source.get(document, 0)
+        self.footnotes_rendered += len(self.renderer.references_by_source_document.get(document, ()))
         return rendered_soup
 
     def log_summary(self) -> None:
@@ -292,7 +278,7 @@ class FootnotePipeline:
         }
         expected = [
             detection
-            for detection in self._accepted_noterefs_by_source.get(document, ())
+            for detection in self.renderer.references_by_source_document.get(document, ())
             if id(detection) not in nested_removed_with_parent
         ]
         rendered_keys = {(item.identity, item.target) for item in render_report}
@@ -319,7 +305,7 @@ class FootnotePipeline:
                     )
                 )
 
-        for target, note in self._notes_by_document.get(document, ()):
+        for target, note in self.renderer.notes_by_document.get(document, ()):
             if target not in self.renderer.last_removed_targets:
                 source = self.store.find(target.document, target.fragment)
                 removal_reason = self.renderer.last_removal_issues.get(
@@ -412,64 +398,29 @@ class FootnotePipeline:
         return []
 
     def _parent_content_checks(self, note, target, cache, stack):
-        if self.renderer.should_transplant_note(note.text):
-            if note.segments:
-                has_nested = any(
-                    isinstance(segment, NoteReferenceSegment)
-                    for segment in note.segments
-                )
-                if not has_nested:
-                    return
-                for segment in note.segments:
-                    if isinstance(segment, NoteTextSegment):
-                        piece = segment.text.strip()
-                        if piece:
-                            yield ("text", piece, None, "")
-                        continue
-                    nested_repl = self.renderer._note_replacement(
-                        segment.target, "fnote_transplant", cache, stack
-                    )
-                    if nested_repl:
-                        yield (
-                            "nested",
-                            nested_repl,
-                            segment.target,
-                            self._href_for_link_identity(segment.identity),
-                        )
-                return
-            for nested in self.renderer.nested_references.get(target, ()):
-                nested_target = nested.link.target
-                nested_note = self.notes.get(nested_target)
-                if nested_note is None:
-                    continue
-                nested_repl = self.renderer._note_replacement(
-                    nested_target, "fnote_transplant", cache, stack
-                )
-                if nested_repl:
-                    yield ("nested", nested_repl, nested_target, nested.link.href)
-            return
-
-        for nested_target, href, identity in self._nested_delivery_targets(note, target):
-            nested_repl = self.renderer._note_replacement(
-                nested_target, "fnote_transplant", cache, stack
-            )
-            if nested_repl:
-                yield (
-                    "nested",
-                    nested_repl,
-                    nested_target,
-                    href or self._href_for_link_identity(identity),
-                )
-
-    def _nested_delivery_targets(self, note, target):
+        spoken = self.renderer.should_transplant_note(note.text)
         if note.segments:
-            for segment in note.segments:
-                if isinstance(segment, NoteReferenceSegment):
-                    yield (segment.target, "", segment.identity)
+            if not any(isinstance(part, NoteReferenceSegment) for part in note.segments):
+                return
+            parts = note.segments
+        elif not spoken and note.segments == ():
+            # An empty tuple means hidden references were removed. Only None
+            # allows a filtered parent to recover links from the document index.
             return
-        for nested in self.renderer.nested_references.get(target, ()):
-            if nested.link.target is not None:
-                yield (nested.link.target, nested.link.href, nested.link.identity)
+        else:
+            parts = (item.link for item in self.renderer.nested_references.get(target, ()))
+
+        for part in parts:
+            if isinstance(part, NoteTextSegment):
+                if spoken and part.text.strip():
+                    yield ("text", part.text.strip(), None, "")
+                continue
+            replacement = self.renderer._note_replacement(
+                part.target, "fnote_transplant", cache, stack
+            )
+            if replacement:
+                href = getattr(part, "href", "") or self._href_for_link_identity(part.identity)
+                yield ("nested", replacement, part.target, href)
 
     def _href_for_link_identity(self, identity):
         return self._href_by_identity.get(identity, "")

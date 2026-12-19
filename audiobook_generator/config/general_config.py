@@ -6,7 +6,9 @@ from typing import List, Mapping, Optional
 logger = logging.getLogger(__name__)
 
 EDGE_MP3_FORMAT = 'audio-24khz-48kbitrate-mono-mp3'
-MP3_FORMATS = ('mp3', EDGE_MP3_FORMAT)
+MP3_EXTENSION = 'mp3'
+MP3_FORMATS = (MP3_EXTENSION, EDGE_MP3_FORMAT)
+BREAK_MARKER = '@BRK#'
 MAX_SUM_MODELS = 3
 DEFAULT_SUM_MODEL = "book_sum"
 DEFAULT_SUM_CONCURRENCY = 10

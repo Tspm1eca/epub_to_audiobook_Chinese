@@ -11,6 +11,32 @@ NUMBER = re.compile(r'第\s*[零〇一二三四五六七八九十百千兩\d]+\s
 CAPTION = re.compile(r'^(?:圖|图|表|插圖|插图|fig(?:ure)?\.?|table)\s*[〇一二三四五六七八九十\d]', re.I)
 
 
+def is_hidden(tag):
+    style = tag.get('style', '')
+    displays = re.findall(r'(?:^|;)\s*display\s*:\s*([\w-]+)\s*(!\s*important)?\s*(?=;|$)', style, re.I) if style else []
+    important = [value for value, flag in displays if flag]
+    display = important[-1] if important else displays[-1][0] if displays else ''
+    return (tag.has_attr('hidden') or display.lower() == 'none'
+            or tag.get('aria-hidden', '').lower() == 'true')
+
+
+def is_unspoken(tag):
+    return (is_hidden(tag) or tag.name == 'noscript'
+            or 'pagebreak' in tag.get('epub:type', '').split()
+            or 'doc-pagebreak' in tag.get('role', '').split()
+            or (tag.name in ('rt', 'rp') and tag.find_parent('ruby')))
+
+
+def remove_unspoken(root):
+    """Clean descendants, keeping the root of a popup note even when hidden."""
+    removed_text = False
+    for tag in reversed(root.find_all(True)):
+        if is_unspoken(tag):
+            removed_text = removed_text or bool(tag.get_text(strip=True))
+            tag.decompose()
+    return removed_text
+
+
 def title_key(value):
     return re.sub(r'[\s：:｜|—–-]+', '', value).casefold()
 

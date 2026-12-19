@@ -1,6 +1,5 @@
 import logging
 import json
-import os
 import shutil
 import re
 from pathlib import Path
@@ -8,6 +7,7 @@ from mutagen.id3._frames import TIT2, TPE1, TALB, TRCK
 from mutagen import MutagenError
 from mutagen.id3 import ID3, ID3NoHeaderError
 from .audio_files import staged_file
+from .book_files import book_files, chapter_index
 
 logger = logging.getLogger(__name__)
 
@@ -68,48 +68,33 @@ def set_audio_tags(output_file, audio_tags):
         raise e  # TODO: use this raise to catch unknown errors for now
 
 
-def renumber_mp3_track_tags(directory, new_tracks):
-    """Assign playback order only to recordings made during this run."""
-    sorted_files = sorted(
-        name for name in os.listdir(directory) if re.fullmatch(r"\d{4,}S?_.+\.mp3", name)
-    )
-    sorted_files.sort(key=lambda name: (int(name.split('_', 1)[0].rstrip('S')), 'S' in name.split('_', 1)[0]))
-
-    occupied = set()
-    for filename in sorted_files:
-        if filename in new_tracks:
-            continue
-        try:
-            existing = ID3(Path(directory) / filename)
-            occupied.add(int(str(existing.get('TRCK', '')).split('/')[0]))
-        except (OSError, MutagenError, ValueError):
-            continue
-
+def renumber_mp3_track_tags(directory):
+    """Number body and summary audio in playback order, including earlier runs."""
+    folder = Path(directory)
+    _, texts, audio = book_files(folder)
+    chapters = chapter_index(texts, audio, folder)
     updated_count = 0
-    next_track = 1
-    for idx, filename in enumerate(sorted_files, 1):
-        if filename not in new_tracks:
+    track = 0
+    for number in sorted(chapters, key=int):
+        chapter = chapters[number]
+        if chapter.ambiguous:
             continue
-        idx = max(idx, next_track)
-        while idx in occupied:
-            idx += 1
-        next_track = idx + 1
-        path = os.path.join(directory, filename)
-        try:
+        for stem in (chapter.audio, chapter.summary_audio):
+            if not stem:
+                continue
+            path = folder / (stem + '.mp3')
+            if not path.stat().st_size:
+                continue
+            track += 1
             try:
                 tags = ID3(path)
             except ID3NoHeaderError:
                 tags = ID3()
-
-            if str(tags.get("TRCK", "")) == str(idx):
+            if str(tags.get('TRCK', '')) == str(track):
                 continue
-            tags.delall("TRCK")
-            tags.add(TRCK(encoding=3, text=str(idx)))
+            tags.add(TRCK(encoding=3, text=str(track)))
             with staged_file(path) as staged:
                 shutil.copyfile(path, staged)
                 tags.save(staged)
             updated_count += 1
-        except Exception as e:
-            logger.error(f"Error while renumbering MP3 track tag: {e}, {path}")
-
     return updated_count

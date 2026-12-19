@@ -578,17 +578,12 @@ class FootnoteDetector:
         if not source_strong and self._is_toc_like_document(link.source_document):
             return Detection(link, "other", False, ("rejected: toc-navigation",))
 
-        if source_strong:
-            reasons.extend(source_reasons)
+        if source_strong or target_semantic:
+            if source_strong:
+                reasons.extend(source_reasons)
             if target_reason:
                 reasons.append(target_reason)
-            reasons.append("accepted: explicit-noteref")
-            return Detection(link, "noteref", True, tuple(reasons))
-
-        if target_semantic:
-            if target_reason:
-                reasons.append(target_reason)
-            reasons.append("accepted: target-semantic-note")
+            reasons.append("accepted: explicit-noteref" if source_strong else "accepted: target-semantic-note")
             return Detection(link, "noteref", True, tuple(reasons))
 
         if self._is_bibliography_or_glossary(link.source_element) or self._is_bibliography_or_glossary(

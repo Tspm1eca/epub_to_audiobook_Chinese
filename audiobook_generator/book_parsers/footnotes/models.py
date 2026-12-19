@@ -136,4 +136,5 @@ class ExtractedNote:
     text: str
     removal_elements: Tuple[Tag, ...]
     removed_labels: Tuple[str, ...] = ()
-    segments: Tuple[NoteSegment, ...] = ()
+    # An empty tuple means extraction removed all content, including hidden links.
+    segments: Optional[Tuple[NoteSegment, ...]] = None

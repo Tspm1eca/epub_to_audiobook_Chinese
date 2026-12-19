@@ -13,9 +13,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from audiobook_generator.config.general_config import GeneralConfig, MP3_FORMATS
-from audiobook_generator.tts_providers.base_tts_provider import (
-    get_supported_tts_providers,
-)
+from audiobook_generator.tts_providers.base_tts_provider import get_supported_tts_providers
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
@@ -82,12 +80,13 @@ def handle_args():
         description="Convert text book to audiobook")
     parser.add_argument('--doctor', action='store_true', help='離線檢查環境及指定的輸出目錄')
     parser.add_argument('--json', action='store_true', help='以 JSON 輸出診斷或預覽')
-    parser.add_argument("input_file", nargs='?', help="Path to the EPUB file")
+    parser.add_argument("input_file", nargs='?', help="EPUB file, or existing folder for --from_text / --sum_only")
     parser.add_argument("output_folder", nargs="?", help="Path to the output folder")
+    providers = get_supported_tts_providers()
     parser.add_argument(
         "--tts",
-        choices=get_supported_tts_providers(),
-        default=get_supported_tts_providers()[0],
+        choices=providers,
+        default=providers[0],
         help="Choose TTS provider. Only edge is supported.",
     )
     parser.add_argument(
@@ -160,7 +159,7 @@ def handle_args():
     parser.add_argument(
         "--sum_only",
         action="store_true",
-        help="檢查總結音頻文件是否完全",
+        help="只處理資料夾中的章節摘要和摘要音檔",
     )
 
     parser.add_argument(
@@ -227,6 +226,10 @@ def handle_args():
         parser.error('--json 需要 --preview 或 --doctor')
     if args.preview and (args.from_text or args.sum_only):
         parser.error('--preview 需要 EPUB 解析模式')
+    if (args.from_text or args.sum_only) and not args.output_folder:
+        if not args.input_file or not Path(args.input_file).is_dir():
+            parser.error('--from_text 或 --sum_only 需要現有的章節資料夾')
+        args.output_folder = args.input_file
     if not args.input_file or (not args.output_folder and (not args.preview or args.output_text)):
         parser.error('請提供 EPUB 和輸出資料夾。純預覽可省略輸出資料夾。')
     args.output_folder = args.output_folder or '.'
@@ -237,6 +240,7 @@ async def main():
     config = handle_args()
     from audiobook_generator.core.audiobook_generator import AudiobookGenerator
     from audiobook_generator.core.summary_generator import AudioSummaryGenerator
+    from audiobook_generator.core.recording import TrackRecorder
 
     logger.setLevel(config.log)
 
@@ -244,10 +248,11 @@ async def main():
     report = os.getenv('E2AB_BATCH_REPORT')
     error = None
     try:
-        if not config.sum_only:
-            await AudiobookGenerator(config).run()
-        if not config.preview and not config.no_ai_summary:
-            await AudioSummaryGenerator(config).run()
+        with TrackRecorder(config) as recorder:
+            if not config.sum_only:
+                await AudiobookGenerator(config).run(recorder)
+            if not config.preview and not config.no_ai_summary:
+                await AudioSummaryGenerator(config).run(recorder)
     except Exception as exc:
         error = f"{type(exc).__name__}: {str(exc)[:240]}"
         raise

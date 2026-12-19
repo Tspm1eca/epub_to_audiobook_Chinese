@@ -2,18 +2,16 @@ import logging
 import json
 from collections import Counter
 import os
-import asyncio
 from string import Formatter
 from pathlib import Path
 
 from audiobook_generator.book_parsers.base_book_parser import get_book_parser
 from audiobook_generator.config.general_config import GeneralConfig
-from audiobook_generator.core.audio_tags import AudioTags
-from audiobook_generator.core.utils import book_tags, renumber_mp3_track_tags
+from audiobook_generator.core.utils import book_tags
 from audiobook_generator.core.audio_files import write_text
 from audiobook_generator.core.chapter_list import expected_chapters, save_chapters, verified_chapters
 from .book_files import ChapterFiles, book_files, chapter_index
-from audiobook_generator.tts_providers.base_tts_provider import get_async_tts_provider
+from .recording import TrackRecorder
 
 logger = logging.getLogger(__name__)
 
@@ -37,29 +35,37 @@ class AudiobookGenerator:
     def __str__(self) -> str:
         return f"{self.config}"
 
-    async def run(self):
+    async def run(self, recorder=None):
         logger.info(f"🟢 Start - {os.path.basename(self.config.input_file)}")
         folder = Path(self.config.output_folder)
         if not self.config.preview or self.config.output_text:
             folder.mkdir(parents=True, exist_ok=True)
-        provider = await get_async_tts_provider(self.config)
+        tracks = recorder or TrackRecorder(self.config)
         self.config.chapter_titles = {}
         self.config.chapter_texts = {}
-        self.config.new_tracks = set()
         config = self.config
         _, texts, audio = book_files(folder) if folder.is_dir() else ([], {}, set())
         config.chapter_files = chapter_index(texts, audio, folder)
         if config.from_text:
             config.book_tags = book_tags(folder)
         else:
-            self._prepare_epub(folder, provider.get_break_string(), texts, audio)
+            self._prepare_epub(folder, tracks.provider.get_break_string(), texts)
             if config.preview:
                 return
         if config.from_text or config.chapter_list:
             self._resume_text(folder)
-        await self._record_chapters(folder, provider)
+        recordings = {}
+        for name, text in config.chapter_texts.items():
+            files = config.chapter_files.get(name.partition('_')[0])
+            if config.skip_existing and files and files.audio:
+                config.counts['reused'] += 1
+            else:
+                recordings[name] = (folder / name, text)
+        await tracks.record_tracks(recordings)
+        if recorder is None and config.no_ai_summary:
+            tracks.finish()
 
-    def _prepare_epub(self, folder, break_string, texts, audio):
+    def _prepare_epub(self, folder, break_string, texts):
         config = self.config
         parser = get_book_parser(config)
         chapters = parser.get_chapters(break_string)
@@ -69,23 +75,23 @@ class AudiobookGenerator:
         indices = range(config.chapter_start, config.chapter_end + 1)
         if batch:
             indices = range(1, len(chapters) + 1)
-            expected = expected_chapters(folder, texts, audio)
+            expected = expected_chapters(folder, config.chapter_files)
             if expected is None:
                 save_chapters(folder, len(chapters))
             else:
-                indices = verified_chapters(folder, expected, texts, audio, chapters)
+                indices = verified_chapters(folder, expected, texts, config.chapter_files, chapters)
 
-        filenames = {}
+        selected = []
+        titles = Counter(title for title, _ in chapters) if config.preview else None
         for idx in indices:
             title, text = chapters[idx - 1]
             number = f'{idx:04d}'
             files = config.chapter_files.get(number, ChapterFiles())
-            name = chapter_filename(parser, config.filename_template, idx, title, *config.book_tags)
-            if config.skip_existing and not files.ambiguous:
-                name = files.body_name() or name
-            filenames[idx] = name
             if config.skip_existing and files.ambiguous:
                 continue
+            name = chapter_filename(parser, config.filename_template, idx, title, *config.book_tags)
+            if config.skip_existing:
+                name = files.body_name() or name
             reuse_audio = config.skip_existing and files.audio and not config.preview
             if config.skip_existing and files.text:
                 text = (folder / files.text).read_text(encoding='utf-8-sig')
@@ -93,8 +99,11 @@ class AudiobookGenerator:
                 write_text(folder / name, text)
             config.chapter_titles[name] = title
             config.chapter_texts[name] = text
+            if config.preview:
+                selected.append(dict(idx=idx, title=title, filename=name, char_count=len(text),
+                                     repeated=titles[title] > 1, **parser.chapter_info[idx - 1]))
         if config.preview:
-            self.show_preview(parser, chapters, filenames)
+            self.show_preview(selected, titles, len(chapters))
 
     def _resume_text(self, folder):
         config = self.config
@@ -108,57 +117,18 @@ class AudiobookGenerator:
             config.chapter_titles[name] = Path(name).stem.split('_', 1)[1]
             config.chapter_texts[name] = (folder / name).read_text(encoding='utf-8-sig')
 
-    async def _record_chapters(self, folder, provider):
-        author, album = self.config.book_tags
-        semaphore = asyncio.Semaphore(5)
-
-        async def synthesize(name, text):
-            number = name.partition('_')[0]
-            files = self.config.chapter_files.get(number)
-            if self.config.skip_existing and files and files.audio:
-                self.config.counts['reused'] += 1
-                return
-            async with semaphore:
-                output = (folder / name).with_suffix('.mp3')
-                if not text.strip():
-                    raise ValueError(f'Empty chapter: {name}')
-                tags = AudioTags(self.config.chapter_titles[name], author, album, int(name.split('_', 1)[0]))
-                result = await provider.async_text_to_speech(
-                    text, str(output), tags, skip_existing=self.config.skip_existing
-                )
-                if result == 'generated':
-                    self.config.new_tracks.add(output.name)
-                if hasattr(self.config, 'counts'):
-                    self.config.counts[result] += 1
-
-        results = await asyncio.gather(
-            *(synthesize(name, text) for name, text in self.config.chapter_texts.items()),
-            return_exceptions=True,
-        )
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
-
-        if getattr(self.config, 'no_ai_summary', False) and self.config.new_tracks:
-            renumber_mp3_track_tags(folder, self.config.new_tracks)
-
-    def show_preview(self, parser, chapters, filenames):
-        titles = Counter(title for title, _ in chapters)
-        selected = []
-        for idx, (title, text) in enumerate(chapters, 1):
-            if self.config.chapter_start <= idx <= self.config.chapter_end:
-                selected.append(dict(idx=idx, title=title, filename=filenames[idx], char_count=len(text),
-                                     repeated=titles[title] > 1, **parser.chapter_info[idx - 1]))
+    def show_preview(self, selected, titles, chapter_count):
+        author, book = self.config.book_tags
         counts = Counter(item['source'] for item in selected)
-        report = dict(book=parser.get_book_title(), author=parser.get_book_author(),
-                      chapter_count=len(chapters), selected_chapters=len(selected),
+        report = dict(book=book, author=author,
+                      chapter_count=chapter_count, selected_chapters=len(selected),
                       total_chars=sum(item['char_count'] for item in selected),
                       sources=counts, repeated_titles=[t for t, n in titles.items() if n > 1],
                       chapters=selected)
         if getattr(self.config, 'json', False):
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return
-        print(f"《{report['book']}》共 {len(chapters)} 章，選取 {len(selected)} 章，{report['total_chars']} 字")
+        print(f"《{report['book']}》共 {chapter_count} 章，選取 {len(selected)} 章，{report['total_chars']} 字")
         for item in selected:
             flag = ' [重複標題]' if item['repeated'] else ''
             print(f"{item['idx']:04d}  {item['source']:10} {item['char_count']:6} 字  {item['title']}{flag}")

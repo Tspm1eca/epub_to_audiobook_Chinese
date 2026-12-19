@@ -6,12 +6,10 @@ from pathlib import Path
 import aiohttp
 
 from .audio_files import write_text
-from .audio_tags import AudioTags
+from .recording import TrackRecorder
 from .book_files import ChapterFiles, book_files, chapter_index
 from .summary_client import SummaryClient, _format_slot_list
-from .summary_text import count_chinese_chars, summary_txt_filename
-from .utils import book_tags, renumber_mp3_track_tags
-from audiobook_generator.tts_providers.base_tts_provider import get_async_tts_provider
+from .summary_text import summary_txt_filename
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +52,7 @@ class AudioSummaryGenerator(SummaryClient):
             async_tasks = [self._process_llm_task(session, task) for task in tasks_for_llm]
             await asyncio.gather(*async_tasks)
 
-    async def run(self):
+    async def run(self, recorder=None):
         output_folder = self.output_folder
         logger.info(f"Starting summary generation: {os.path.basename(self.config.input_file)}")
 
@@ -65,6 +63,7 @@ class AudioSummaryGenerator(SummaryClient):
             logger.error(f"Output folder not found: {output_folder}")
             return
 
+        tracks = recorder or TrackRecorder(self.config)
         self.pending = set()
         self.recordings = {}
         folder = Path(output_folder)
@@ -95,33 +94,8 @@ class AudioSummaryGenerator(SummaryClient):
                 self.config.counts['summary_reused'] += 1
         if tasks:
             await self._run_llm_tasks(tasks)
-        await self._run_tts_tasks(folder)
+        self.pending.update(await tracks.record_tracks(self.recordings, summary=True))
+        if recorder is None:
+            tracks.finish()
         if self.pending:
             raise RuntimeError(f"Summary failed: {', '.join(sorted(self.pending))}")
-
-    async def _run_tts_tasks(self, folder):
-        new_tracks = getattr(self.config, 'new_tracks', set())
-        if self.recordings:
-            provider = await get_async_tts_provider(self.config)
-            tags = getattr(self.config, 'book_tags', None) or book_tags(folder)
-            semaphore = asyncio.Semaphore(5)
-
-            async def record(name, path, content):
-                async with semaphore:
-                    try:
-                        number, label = Path(name).stem.split('_', 1)
-                        title = getattr(self.config, 'chapter_titles', {}).get(name, label)
-                        audio_tags = AudioTags(f"{title}（摘要）", *tags, int(number))
-                        output = path.with_suffix('.mp3')
-                        logger.info('Converting summary (%s Chinese characters): %s', count_chinese_chars(content), output.name)
-                        result = await provider.async_text_to_speech(content, str(output), audio_tags, skip_existing=True)
-                        self.config.counts['summary_' + result] += 1
-                        if result == 'generated':
-                            new_tracks.add(output.name)
-                    except Exception as exc:
-                        self.pending.add(name)
-                        logger.error('Could not record %s: %s', path, exc)
-
-            await asyncio.gather(*(record(name, *item) for name, item in self.recordings.items()))
-        if new_tracks:
-            renumber_mp3_track_tags(folder, new_tracks)

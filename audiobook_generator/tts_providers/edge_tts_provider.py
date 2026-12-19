@@ -15,7 +15,7 @@ from audiobook_generator.config.general_config import GeneralConfig, MP3_FORMATS
 from audiobook_generator.core.audio_tags import AudioTags
 from audiobook_generator.core.audio_files import finish_audio, staged_file
 from audiobook_generator.core.utils import normalize_tts_pronunciation
-from audiobook_generator.tts_providers.base_tts_provider import BaseTTSProvider
+from audiobook_generator.tts_providers.base_tts_provider import BaseTTSProvider, TTS_EDGE
 
 logger = logging.getLogger(__name__)
 
@@ -215,7 +215,8 @@ def _silence(duration, sample_rate, bit_depth):
 class EdgeTTSProvider(BaseTTSProvider):
     def __init__(self, config: GeneralConfig):
         logger.setLevel(config.log)
-        # TTS provider specific config
+        if getattr(config, "tts", TTS_EDGE) != TTS_EDGE:
+            raise ValueError(f"Invalid TTS provider: {config.tts}")
         config.voice_name = config.voice_name or "en-US-GuyNeural"
         if config.output_format and config.output_format.lower() not in MP3_FORMATS:
             raise ValueError('Only MP3 output is supported')
@@ -227,9 +228,6 @@ class EdgeTTSProvider(BaseTTSProvider):
         super().__init__(config)
         self._validation_lock = asyncio.Lock()
         self._validated = False
-
-    def __str__(self) -> str:
-        return f"{self.config}"
 
     async def validate_config(self):
         supported_voices = await get_supported_voices(proxy=self.config.proxy)
@@ -272,9 +270,3 @@ class EdgeTTSProvider(BaseTTSProvider):
             await asyncio.to_thread(finish_audio, staged, audio_tags)
         logger.info(f"{os.path.basename(output_file)} Proceed Time: {round(time.time() - start, 2)}s")
         return "generated"
-
-    def get_break_string(self):
-        return " @BRK#"
-
-    def get_output_file_extension(self):
-        return "mp3"

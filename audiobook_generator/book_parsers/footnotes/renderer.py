@@ -64,6 +64,7 @@ class FootnoteRenderer:
         detections: Iterable[Detection],
         notes: Dict[FragmentTarget, ExtractedNote],
         *,
+        target_index=None,
         fnote_prefix: str = "",
         fnote_suffix: str = "",
     ):
@@ -81,32 +82,27 @@ class FootnoteRenderer:
         ]
         self._noterefs_by_target_document = defaultdict(list)
         for detection in self._accepted_noterefs:
-            if detection.link.target is not None:
-                self._noterefs_by_target_document[
-                    detection.link.target.document
-                ].append(detection)
-        self._ordered_targets_by_document, self._target_enters_by_document = (
-            order_tags_by_document(
-                detection.link.target_element
-                for detection in self._accepted_noterefs
+            self._noterefs_by_target_document[detection.link.target.document].append(detection)
+        if target_index is None:
+            target_index = order_tags_by_document(
+                detection.link.target_element for detection in self._accepted_noterefs
                 if detection.link.target_element is not None
             )
-        )
+        self._ordered_targets_by_document, self._target_enters_by_document = target_index
         self._fragment_for_element = {
             id(detection.link.target_element): detection.link.target
             for detection in self._accepted_noterefs
             if detection.link.target_element is not None
-            and detection.link.target is not None
         }
         self._nested_references = self._index_nested_references()
         self._overlapping_targets = self._overlapping_removal_targets(self.notes)
-        self._notes_by_document = defaultdict(list)
+        self.notes_by_document = defaultdict(list)
         for target, note in self.notes.items():
-            self._notes_by_document[target.document].append((target, note))
-        self._references_by_source_document = defaultdict(list)
+            self.notes_by_document[target.document].append((target, note))
+        self.references_by_source_document = defaultdict(list)
         for detection in self._accepted_noterefs:
             if detection.link.target in self.notes:
-                self._references_by_source_document[
+                self.references_by_source_document[
                     detection.link.source_document
                 ].append(detection)
         self.last_render_report: List[RenderedReference] = []
@@ -153,37 +149,19 @@ class FootnoteRenderer:
         if mode is None:
             return rendered
 
-        references = list(self._references_by_source_document.get(canonical, ()))
-        rendered_anchors = rendered.find_all("a", href=True)
-        rendered_sources = {}
-        for detection in references:
-            source_index = detection.link.source_index
-            if source_index is not None and 0 <= source_index < len(rendered_anchors):
-                source = rendered_anchors[source_index]
-            else:
-                source = self._clone_container(
-                    rendered,
-                    detection.link.source_element,
-                    detection.link.source_document,
-                )
-            rendered_sources[id(detection)] = source
-        original_reference_elements = {
-            id(detection.link.source_element) for detection in references
-        }
-        rendered_reference_elements = {
-            id(source) for source in rendered_sources.values() if source is not None
-        }
-        rendered_replacement_nodes = set()
-        replacement_nodes: List[NavigableString] = []
-        expanded_note_cache: Dict[FragmentTarget, str] = {}
-        containers: List[Tag] = []
-        overlapping_targets = self._overlapping_targets
+        removal_candidates = self._removal_candidates(rendered, canonical)
+        containers = [tag for group in removal_candidates.values() for tag in group]
+        replacement_nodes = self._replace_references(rendered, canonical, mode, containers)
+        self._remove_notes(rendered, canonical, removal_candidates, containers)
+        self._update_final_render_status(rendered, replacement_nodes)
+        return rendered
 
+    def _removal_candidates(self, rendered, canonical):
         removal_candidates: Dict[FragmentTarget, List[Tag]] = {}
         clone_by_original: Dict[int, Tag] = {}
         original_by_clone: Dict[int, int] = {}
-        for target, note in self._notes_by_document.get(canonical, ()):
-            if target in overlapping_targets:
+        for target, note in self.notes_by_document.get(canonical, ()):
+            if target in self._overlapping_targets:
                 self.last_removal_issues[target] = "overlapping-removal-elements"
                 continue
             candidate_containers = []
@@ -211,17 +189,7 @@ class FootnoteRenderer:
                         break
                     clone_id = id(removal_element)
                     taken = original_by_clone.get(clone_id)
-                    pending_taken = next(
-                        (
-                            pending_id
-                            for pending_id, pending_tag in pending
-                            if id(pending_tag) == clone_id
-                        ),
-                        None,
-                    )
-                    if (taken is not None and taken != original_id) or (
-                        pending_taken is not None and pending_taken != original_id
-                    ):
+                    if taken is not None and taken != original_id:
                         self.last_removal_issues[target] = "duplicate-rendered-mapping"
                         valid = False
                         break
@@ -238,7 +206,30 @@ class FootnoteRenderer:
                     clone_by_original[original_id] = removal_element
                     original_by_clone[id(removal_element)] = original_id
                 removal_candidates[target] = candidate_containers
-                containers.extend(candidate_containers)
+        return removal_candidates
+
+    def _replace_references(self, rendered, canonical, mode, containers):
+        references = list(self.references_by_source_document.get(canonical, ()))
+        rendered_anchors = rendered.find_all("a", href=True)
+        rendered_sources = {}
+        for detection in references:
+            source_index = detection.link.source_index
+            if source_index is not None and 0 <= source_index < len(rendered_anchors):
+                source = rendered_anchors[source_index]
+            else:
+                source = self._clone_container(
+                    rendered,
+                    detection.link.source_element,
+                    detection.link.source_document,
+                )
+            rendered_sources[id(detection)] = source
+        original_reference_elements = {
+            id(detection.link.source_element) for detection in references
+        }
+        rendered_reference_elements = {
+            id(source) for source in rendered_sources.values() if source is not None
+        }
+        replacement_nodes = []
         for detection in references:
             source = rendered_sources.get(id(detection))
             note = self.notes.get(detection.link.target)
@@ -255,36 +246,16 @@ class FootnoteRenderer:
             replacement = self._note_replacement(
                 detection.link.target,
                 mode,
-                expanded_note_cache,
+                self.last_expanded_cache,
             )
-            original_parent = detection.link.source_element.parent
-            original_before = self._sibling_text(
-                original_parent,
-                detection.link.source_element,
-                before=True,
-                ignored_ids=original_reference_elements,
+            original_before, original_after = self._surrounding_text(
+                detection.link.source_element, original_reference_elements
             )
-            original_after = self._sibling_text(
-                original_parent,
-                detection.link.source_element,
-                before=False,
-                ignored_ids=original_reference_elements,
-            )
-            rendered_parent = source.parent
             replacement_node = NavigableString(replacement)
             source.replace_with(replacement_node)
-            rendered_replacement_nodes.add(id(replacement_node))
-            rendered_before = self._sibling_text(
-                rendered_parent,
-                replacement_node,
-                before=True,
-                ignored_ids=rendered_reference_elements | rendered_replacement_nodes,
-            )
-            rendered_after = self._sibling_text(
-                rendered_parent,
-                replacement_node,
-                before=False,
-                ignored_ids=rendered_reference_elements | rendered_replacement_nodes,
+            rendered_reference_elements.add(id(replacement_node))
+            rendered_before, rendered_after = self._surrounding_text(
+                replacement_node, rendered_reference_elements
             )
             self.last_render_report.append(
                 RenderedReference(
@@ -311,7 +282,9 @@ class FootnoteRenderer:
             )
             replacement_nodes.append(replacement_node)
 
-        self.last_expanded_cache = dict(expanded_note_cache)
+        return replacement_nodes
+
+    def _remove_notes(self, rendered, canonical, removal_candidates, containers):
         pending_heading_evidence = self._pending_note_heading_evidence(
             rendered, removal_candidates
         )
@@ -346,8 +319,6 @@ class FootnoteRenderer:
                 pending_heading_evidence, canonical
             )
         )
-        self._update_final_render_status(rendered, replacement_nodes)
-        return rendered
 
     @staticmethod
     def _overlapping_removal_targets(notes):
@@ -425,7 +396,7 @@ class FootnoteRenderer:
         return "".join(chunks)
 
     def _nested_targets_in_order(self, note, target):
-        if note.segments:
+        if note.segments is not None:
             return [
                 segment.target
                 for segment in note.segments
@@ -537,25 +508,17 @@ class FootnoteRenderer:
         return self.render(document, mode, **kwargs).get_text()
 
     @staticmethod
-    def _sibling_text(
-        parent: Optional[Tag], child, *, before: bool, ignored_ids=()
-    ) -> str:
-        if not isinstance(parent, Tag):
+    def _surrounding_text(child, ignored_ids):
+        def nearest(siblings):
+            for item in siblings:
+                if id(item) in ignored_ids:
+                    continue
+                text = item.get_text() if isinstance(item, Tag) else str(item)
+                if text.strip():
+                    return text
             return ""
-        children = list(parent.children)
-        index = next((index for index, item in enumerate(children) if item is child), None)
-        if index is None:
-            return ""
-        selected = children[:index] if before else children[index + 1 :]
-        selected = reversed(selected) if before else iter(selected)
-        ignored_ids = set(ignored_ids)
-        for item in selected:
-            if id(item) in ignored_ids:
-                continue
-            text = item.get_text() if isinstance(item, Tag) else str(item)
-            if text.strip():
-                return text
-        return ""
+
+        return nearest(child.previous_siblings), nearest(child.next_siblings)
 
     def _clone_container(
         self, rendered: BeautifulSoup, original_container: Tag, document: str

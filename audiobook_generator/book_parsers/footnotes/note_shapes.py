@@ -4,6 +4,8 @@ This module does not decide what to delete. It does not import visual_markers
 or orphan_notes.
 """
 
+from itertools import islice
+
 import regex as re
 from bs4 import Comment, NavigableString, ProcessingInstruction, Tag
 
@@ -127,50 +129,34 @@ def _is_visual_superscript_marker(tag):
 def _is_math_protected_superscript(tag):
     if not _is_visual_superscript_marker(tag):
         return False
-    previous = _previous_significant_char(tag)
+    chars = _previous_significant_chars(tag)
+    previous = next(chars, None)
     if previous and previous.isascii() and previous.isalnum():
         return True
-    marker_text = tag.get_text(strip=True)
-    if marker_text not in MATH_EXPONENT_TEXTS:
+    if tag.get_text(strip=True) not in MATH_EXPONENT_TEXTS:
         return False
     if not previous or not CHINESE_CHAR_PATTERN.fullmatch(previous):
         return False
-    before_unit = _char_before_cjk_run(tag)
-    return bool(before_unit) and before_unit in CJK_FORMULA_OPERATORS
-
-def _char_before_cjk_run(tag):
-    """Skip a short CJK unit before tag and return the char in front of it."""
-    block = tag.find_parent(NOTE_MARKER_BLOCK_TAGS) or tag.parent
-    previous = tag.previous_element
-    cjk_count = 0
-    while previous is not None and previous is not block:
-        if isinstance(previous, NavigableString) and not isinstance(
-            previous, (Comment, ProcessingInstruction)
-        ):
-            for char in reversed(str(previous)):
-                if char.isspace():
-                    continue
-                if CHINESE_CHAR_PATTERN.fullmatch(char):
-                    cjk_count += 1
-                    if cjk_count > CJK_UNIT_MAX_CHARS:
-                        return None
-                    continue
-                return char
-        previous = previous.previous_element
-    return None
+    # The first unit character was already consumed above.
+    for char in islice(chars, CJK_UNIT_MAX_CHARS):
+        if not CHINESE_CHAR_PATTERN.fullmatch(char):
+            return char in CJK_FORMULA_OPERATORS
+    return False
 
 def _previous_significant_char(tag):
+    return next(_previous_significant_chars(tag), None)
+
+def _previous_significant_chars(tag):
     block = tag.find_parent(NOTE_MARKER_BLOCK_TAGS) or tag.parent
-    previous = tag.previous_element
-    while previous is not None and previous is not block:
+    for previous in tag.previous_elements:
+        if previous is block:
+            break
         if isinstance(previous, NavigableString) and not isinstance(
             previous, (Comment, ProcessingInstruction)
         ):
             for char in reversed(str(previous)):
                 if not char.isspace():
-                    return char
-        previous = previous.previous_element
-    return None
+                    yield char
 
 def _orphan_content_items(soup, protected_ids=None):
     root = soup.find("body")

@@ -8,6 +8,8 @@ from typing import Optional
 
 from .summary_text import MIN_CHAPTER_CHARS_FOR_SUMMARY, count_chinese_chars, has_summary_body
 
+TRACKS_PENDING = '.tracks_pending'
+
 
 def book_files(folder):
     books, texts, audio = [], {}, set()
@@ -91,10 +93,10 @@ def chapter_index(texts, audio, folder):
     return chapters
 
 
-def needs_conversion(folder, texts, audio, summaries, slots, *, index=None):
+def needs_conversion(folder, texts, index, summaries, slots):
     folder = Path(folder)
-    if index is None:
-        index = chapter_index(texts, audio, folder)
+    if (folder / TRACKS_PENDING).is_file():
+        return True
     for chapter in index.values():
         if chapter.needs_audio:
             return True

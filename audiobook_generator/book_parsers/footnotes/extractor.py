@@ -10,6 +10,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from bs4 import BeautifulSoup, Comment, NavigableString, ProcessingInstruction, Tag
 
+from ..chapter_layout import is_hidden, is_unspoken, remove_unspoken
 from .detector import (
     BLOCK_TAGS,
     HEADING_TAGS,
@@ -124,12 +125,8 @@ class FootnoteExtractor:
                     detection
                 )
         self._accepted_by_container: Dict[int, List[Tag]] = {}
-        self._ordered_targets_by_document, self._target_enters_by_document = (
-            order_tags_by_document(
-                detection.link.target_element
-                for detection in self._accepted_noterefs
-                if detection.link.target_element is not None
-            )
+        self.target_index = order_tags_by_document(
+            detection.link.target_element for detection in self._accepted_noterefs
         )
         (
             self._ordered_noteref_sources_by_document,
@@ -152,11 +149,8 @@ class FootnoteExtractor:
             ]
         self._target_elements = {
             detection.link.target: detection.link.target_element
-            for detection in self.detections
-            if detection.accepted
-            and detection.kind == "noteref"
-            and detection.link.target is not None
-            and detection.link.target_element is not None
+            for detection in self._accepted_noterefs
+            if detection.link.target is not None
         }
         (
             self._ordered_resolved_sources_by_document,
@@ -267,17 +261,18 @@ class FootnoteExtractor:
             if not segmented and next_clone is not None:
                 self._remove_after(next_clone, container_clone)
             self._remove_confirmed_label(target, target_element, container_clone, target_clone)
+            popup_target = target_clone.parent
             target_clone.decompose()
-
-        if not marker_target:
+        else:
             self._remove_confirmed_label(target, target_element, container_clone, target_clone)
+            popup_target = target_clone
 
-        # These standalone navigation/line-break symbols were removed from
-        # transplanted notes by the legacy parser. Keep that cleanup scoped to
-        # extracted note text so ordinary body symbols remain untouched.
+        popup = self._detach_popup_target(container_clone, popup_target)
+        removed_text = remove_unspoken(container_clone)
         text, segments = self._note_content(container_clone)
-        text = NOTE_SYMBOL_PATTERN.sub("", text)
-        segments = self._scrub_symbol_segments(segments)
+        if popup is not None and not segments:
+            removed_text |= remove_unspoken(popup)
+            text, segments = self._note_content(popup)
         # A reciprocal link can prove an untagged standalone note too. Do not
         # extend this to sliced/shared containers or notes carrying media.
         standalone_empty_note = (
@@ -291,7 +286,7 @@ class FootnoteExtractor:
             )
             and not container.find(_MEDIA_TAGS)
         )
-        if not text and not standalone_empty_note:
+        if not text and not removed_text and not standalone_empty_note:
             self.ambiguous[target] = "empty-note"
             return None
         return ExtractedNote(
@@ -548,6 +543,16 @@ class FootnoteExtractor:
             return None, reason
         return None, None
 
+    @staticmethod
+    def _detach_popup_target(container: Tag, target: Optional[Tag]) -> Optional[Tag]:
+        """Reserve only the linked text when the target or its wrapper is hidden."""
+        node = target
+        while node is not None and node is not container and node.parent is not None:
+            if is_hidden(node):
+                return target.extract()
+            node = node.parent
+        return None
+
     def _extract_multiblock(
         self,
         target: FragmentTarget,
@@ -556,7 +561,12 @@ class FootnoteExtractor:
     ) -> Optional[ExtractedNote]:
         block_texts = []
         block_segments = []
+        removed_text = False
+        popup = None
         for block in multiblock.owned_blocks:
+            if block is not multiblock.start_block and is_unspoken(block):
+                removed_text = removed_text or bool(block.get_text(strip=True))
+                continue
             block_clone = copy.deepcopy(block)
             self._stamp_nested_references(block, block_clone)
             self._remove_backlinks(target.document, block, block_clone, target_element)
@@ -572,15 +582,21 @@ class FootnoteExtractor:
                     self._remove_confirmed_label(
                         target, target_element, block_clone, target_clone
                     )
+                    popup_target = target_clone.parent
                     target_clone.decompose()
                 else:
                     self._remove_confirmed_label(
                         target, target_element, block_clone, target_clone
                     )
+                    popup_target = target_clone
 
+                if is_hidden(block):
+                    popup = block_clone
+                    continue
+                popup = self._detach_popup_target(block_clone, popup_target)
+
+            removed_text |= remove_unspoken(block_clone)
             text, segments = self._note_content(block_clone)
-            text = NOTE_SYMBOL_PATTERN.sub("", text)
-            segments = self._scrub_symbol_segments(segments)
             if text or any(
                 isinstance(segment, NoteReferenceSegment) for segment in segments
             ):
@@ -591,7 +607,10 @@ class FootnoteExtractor:
                 block_segments.extend(segments)
 
         text = "\n".join(block_texts)
-        if not text:
+        if popup is not None and not block_segments:
+            removed_text |= remove_unspoken(popup)
+            text, block_segments = self._note_content(popup)
+        if not text and not removed_text:
             self.ambiguous[target] = "empty-note"
             return None
         return ExtractedNote(
@@ -941,8 +960,7 @@ class FootnoteExtractor:
             return cached
         inside = self._slice_inside(
             container,
-            self._ordered_targets_by_document,
-            self._target_enters_by_document,
+            *self.target_index,
         )
         if inside is None:
             targets: List[Tag] = []
@@ -1228,7 +1246,9 @@ class FootnoteExtractor:
 
     def _note_content(self, container: Tag) -> Tuple[str, Tuple]:
         tokens = self._content_tokens(container)
-        return self._tokens_to_text_and_segments(tokens)
+        text, segments = self._tokens_to_text_and_segments(tokens)
+        # Strip navigation symbols only from extracted notes, never from the body.
+        return NOTE_SYMBOL_PATTERN.sub("", text), self._scrub_symbol_segments(segments)
 
     def _content_tokens(self, node):
         if isinstance(node, Tag):

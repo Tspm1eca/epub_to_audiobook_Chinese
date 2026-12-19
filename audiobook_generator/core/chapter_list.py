@@ -5,6 +5,7 @@ import re
 from bisect import bisect_left
 from collections import defaultdict
 
+from audiobook_generator.config.general_config import BREAK_MARKER
 from .audio_files import write_text
 
 CHAPTER_LIST = '.chapters.json'
@@ -17,7 +18,7 @@ def save_chapters(folder, count=None):
     write_text(folder / CHAPTER_LIST, json.dumps(data, indent=4) + '\n')
 
 
-def expected_chapters(folder, texts, audio):
+def expected_chapters(folder, index):
     """None denotes a new book. An empty set disables pair recovery."""
     path = folder / CHAPTER_LIST
     try:
@@ -35,7 +36,7 @@ def expected_chapters(folder, texts, audio):
                 raise ValueError('章號應為從 0001 開始的字串')
         return set(numbers)
     except FileNotFoundError:
-        if not texts and not audio:
+        if not index:
             return None
         save_chapters(folder)
     except (OSError, ValueError) as exc:
@@ -43,18 +44,15 @@ def expected_chapters(folder, texts, audio):
     return set()
 
 
-def missing_chapters(expected, texts, audio, *, index=None):
+def missing_chapters(expected, index):
     if not expected:
         return set()
-    if index is not None:
-        return expected.difference(number for number, files in index.items()
-                                   if files.text or files.audio or files.ambiguous)
-    # Summary prefixes such as 0001S cannot satisfy a body chapter number.
-    return expected.difference(name.partition('_')[0] for name in (*texts, *audio))
+    return expected.difference(number for number, files in index.items()
+                               if files.text or files.audio or files.ambiguous)
 
 
-def verified_chapters(folder, expected, texts, audio, chapters):
-    missing = missing_chapters(expected, texts, audio)
+def verified_chapters(folder, expected, texts, chapter_files, chapters):
+    missing = missing_chapters(expected, chapter_files)
     if not missing:
         return []
     available = defaultdict(list)
@@ -68,13 +66,13 @@ def verified_chapters(folder, expected, texts, audio, chapters):
         return []
     if not positions:
         # A new book can be interrupted before its first TXT is written.
-        if texts or audio or len(chapters) != len(expected):
+        if chapter_files or len(chapters) != len(expected):
             logging.warning('%s 缺少可核對的正文 TXT，略過缺章修復', folder)
             return []
         return sorted(map(int, missing))
 
     def normalized(text):
-        return ''.join(text.replace('@BRK#', '').split())
+        return ''.join(text.replace(BREAK_MARKER, '').split())
 
     checked = {}
     verified = []

@@ -599,32 +599,28 @@ class SummaryClient:
         model_count = len(configured)
 
         for model_index, slot in enumerate(configured):
-            if await self._is_slot_disabled(slot):
-                continue
+            data = self._chat_request_data(
+                slot.model,
+                [
+                    {"role": "system", "content": SUMMARY_PROMPT.strip()},
+                    {"role": "user", "content": text},
+                ],
+                SUMMARY_MAX_TOKENS,
+            )
             for attempt in range(1, ATTEMPTS_PER_MODEL + 1):
                 if await self._is_slot_disabled(slot):
                     break
-                logger.info(
-                    f"Requesting LLM for {filename} model={slot} "
+                context = (
+                    f"for {filename} model={slot} "
                     f"({model_index + 1}/{model_count}) attempt {attempt}/{ATTEMPTS_PER_MODEL}"
                 )
-                data = self._chat_request_data(
-                    slot.model,
-                    [
-                        {"role": "system", "content": SUMMARY_PROMPT.strip()},
-                        {"role": "user", "content": text},
-                    ],
-                    SUMMARY_MAX_TOKENS,
-                )
+                logger.info("Requesting LLM %s", context)
                 request_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 result = await self._post_chat_completion(
                     session,
                     data,
                     LLM_REQUEST_TIMEOUT_SECONDS,
-                    (
-                        f"Unexpected error requesting LLM for {filename} model={slot} "
-                        f"({model_index + 1}/{model_count}) attempt {attempt}/{ATTEMPTS_PER_MODEL}"
-                    ),
+                    f"Unexpected error requesting LLM {context}",
                     slot,
                 )
                 switch_reason = result.switch_reason
@@ -662,57 +658,22 @@ class SummaryClient:
                     fail_streak = await self._note_model_call_failure(slot, fail_reason)
 
                 disabled = await self._disabled_models_snapshot()
-                last_model = not any(
-                    later.key not in disabled
-                    for later in configured[model_index + 1:]
-                )
-                last_attempt = (
-                    bool(switch_reason)
-                    or slot.key in disabled
-                    or attempt == ATTEMPTS_PER_MODEL
-                )
-                streak_note = (
-                    f"; model consecutive failures {fail_streak}/{ATTEMPTS_PER_MODEL}"
-                    if fail_streak
-                    else ""
-                )
-
+                retry = not switch_reason and slot.key not in disabled and attempt < ATTEMPTS_PER_MODEL
                 if switch_reason:
-                    if last_model:
-                        logger.warning(
-                            f"{switch_reason} on model={slot} for {filename}; giving up this chapter"
-                        )
-                    else:
-                        logger.warning(
-                            f"{switch_reason} on model={slot} for {filename}; switching to next model"
-                        )
-                elif last_attempt and not last_model:
-                    logger.warning(
-                        f"LLM request for {filename} model={slot} "
-                        f"({model_index + 1}/{model_count}) attempt {attempt}/{ATTEMPTS_PER_MODEL} "
-                        f"failed ({fail_reason}){streak_note}; switching to next model"
-                    )
-                elif not last_attempt:
-                    logger.warning(
-                        f"LLM request for {filename} model={slot} "
-                        f"({model_index + 1}/{model_count}) attempt {attempt}/{ATTEMPTS_PER_MODEL} "
-                        f"failed ({fail_reason}){streak_note}; retrying same model in {RETRY_DELAY_SECONDS}s"
-                    )
+                    message = f"{switch_reason} on model={slot} for {filename}"
                 else:
-                    logger.warning(
-                        f"LLM request for {filename} model={slot} "
-                        f"({model_index + 1}/{model_count}) attempt {attempt}/{ATTEMPTS_PER_MODEL} "
-                        f"failed ({fail_reason}){streak_note}"
-                    )
-
-                if last_model and last_attempt:
-                    logger.error(_all_models_failed_message(filename, model_count))
-                    return ""
-
-                if switch_reason or slot.key in disabled:
-                    break
-                if attempt < ATTEMPTS_PER_MODEL:
+                    message = f"LLM request {context} failed ({fail_reason})"
+                    if fail_streak:
+                        message += f"; model consecutive failures {fail_streak}/{ATTEMPTS_PER_MODEL}"
+                if retry:
+                    logger.warning("%s; retrying same model in %ss", message, RETRY_DELAY_SECONDS)
                     await asyncio.sleep(RETRY_DELAY_SECONDS)
+                    continue
+                if any(later.key not in disabled for later in configured[model_index + 1:]):
+                    logger.warning("%s; switching to next model", message)
+                else:
+                    logger.warning("%s; giving up this chapter", message)
+                break
 
         logger.error(_all_models_failed_message(filename, model_count))
         return ""

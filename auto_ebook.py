@@ -149,32 +149,25 @@ def setup_logging(log_file):
     )
 
 # --- 核心功能 ---
-def run_conversion(config, epub_path, output_dir, **kwargs):
-    """
-    統一的轉換命令執行函數
-    :param config: Config 對象
-    :param epub_path: EPUB 文件路徑
-    :param output_dir: 輸出目錄
-    :param kwargs: 其他傳遞給 main.py 的參數
-    """
+def run_conversion(config, epub_path, output_dir, *, from_text=False, fnote_transplant=None):
+    """從 EPUB 建立或修復章節，或直接從現有 TXT 補錄。"""
+    if from_text and fnote_transplant:
+        raise ValueError('從 TXT 補錄時無法移植 EPUB 註腳')
     base_cmd = [
         sys.executable, str(config.e2ab_script_path),
-        '--skip_existing',
-        '--tts', 'edge',
         '--voice_name', VOICE,
         '--language', LANGUAGE,
         '--break_duration', str(round(BREAK_DURATION_SECONDS * 1000)),
         '--voice_volume', '100',
-        '--output_text',
-        str(epub_path),
-        str(output_dir)
     ]
-
-    # 根據 kwargs 動態添加參數
-    if kwargs.get('from_text'):
-        base_cmd.append('--from_text')
-    if kwargs.get('fnote_transplant'):
-        base_cmd.extend(['--fnote_transplant', '--chapter_list'])
+    if from_text:
+        base_cmd.extend(['--from_text', str(output_dir)])
+    else:
+        if fnote_transplant is False:
+            base_cmd.extend(['--skip_existing', '--output_text'])
+        else:
+            base_cmd.extend(['--fnote_transplant', '--chapter_list'])
+        base_cmd.extend([str(epub_path), str(output_dir)])
     if not config.generate_ai_summaries:
         base_cmd.append('--no_ai_summary')
     elif config.capture_invalid_summaries:
@@ -252,14 +245,14 @@ def run(config):
             book = folder / books[0] if books else folder
             if book.name in failures:
                 continue
-            expected = expected_chapters(folder, texts, audio)
             index = chapter_index(texts, audio, folder)
-            missing = missing_chapters(expected, texts, audio, index=index)
+            expected = expected_chapters(folder, index)
+            missing = missing_chapters(expected, index)
             if missing and not books:
                 logging.warning('%s 缺少 EPUB，無法補回章節 %s', folder, sorted(missing))
             if expected is None or (missing and books):
-                stats, error = run_conversion(config, book, folder, fnote_transplant=True)
-            elif needs_conversion(folder, texts, audio, config.generate_ai_summaries, config.llm_slots, index=index):
+                stats, error = run_conversion(config, book, folder)
+            elif needs_conversion(folder, texts, index, config.generate_ai_summaries, config.llm_slots):
                 stats, error = run_conversion(config, book, folder, from_text=True)
             else:
                 skipped += 1
